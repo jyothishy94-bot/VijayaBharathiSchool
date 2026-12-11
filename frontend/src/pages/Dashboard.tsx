@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Search, Calendar, Phone, User, Mail, MapPin, X, FileText, ArrowUpDown, Cloud, CloudOff, ExternalLink, Check, RotateCcw, Trash2 } from "lucide-react";
-import { subscribeToAdmissions, updateAdmissionStatus, deleteAdmissionApplication, isFirebaseConfigured, StudentAdmission, getBackendUrl } from "@/lib/firebase";
+import { subscribeToAdmissions, updateAdmissionStatus, deleteAdmissionApplication, isFirebaseConfigured, StudentAdmission, getBackendUrl, getAdminAuthHeaders } from "@/lib/firebase";
 
 const calculateDecimalAge = (birthDate: string): number | null => {
   if (!birthDate) return null;
@@ -68,7 +68,10 @@ export function Dashboard() {
     const fetchPendingMemories = async () => {
       try {
         const SERVER_BASE_URL = getBackendUrl("").replace(/\/$/, "");
-        const response = await fetch(`${SERVER_BASE_URL}/api/memories/pending`);
+        const authHeaders = await getAdminAuthHeaders();
+        const response = await fetch(`${SERVER_BASE_URL}/api/memories/pending`, {
+          headers: authHeaders
+        });
         if (response.ok) {
           const data = await response.json();
           setPendingMemories(data);
@@ -87,9 +90,10 @@ export function Dashboard() {
     setMemActionLoading(true);
     try {
       const SERVER_BASE_URL = getBackendUrl("").replace(/\/$/, "");
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(`${SERVER_BASE_URL}/api/memories/${id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ status: "approved" })
       });
       if (response.ok) {
@@ -106,9 +110,10 @@ export function Dashboard() {
     setMemActionLoading(true);
     try {
       const SERVER_BASE_URL = getBackendUrl("").replace(/\/$/, "");
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(`${SERVER_BASE_URL}/api/memories/${id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({ status: "declined" })
       });
       if (response.ok) {
@@ -126,8 +131,10 @@ export function Dashboard() {
     setMemActionLoading(true);
     try {
       const SERVER_BASE_URL = getBackendUrl("").replace(/\/$/, "");
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(`${SERVER_BASE_URL}/api/memories/${id}`, {
-        method: "DELETE"
+        method: "DELETE",
+        headers: authHeaders
       });
       if (response.ok) {
         setPendingMemories(prev => prev.filter(m => m.id !== id));

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Armchair, Plus, Minus, CheckCircle2, AlertTriangle, RefreshCw, Cloud, CloudOff, Save, Check } from "lucide-react";
-import { subscribeToSeatsMap, updateClassSeats, isFirebaseConfigured, VALID_CLASSES, SchoolSeatsConfig, ClassSeatConfig, getBackendUrl } from "@/lib/firebase";
+import { subscribeToSeatsMap, updateClassSeats, updateIITSeatsConfig, isFirebaseConfigured, VALID_CLASSES, SchoolSeatsConfig, ClassSeatConfig, getBackendUrl } from "@/lib/firebase";
 
 export interface IITClassConfig {
   total: number;
@@ -185,22 +185,7 @@ export function SeatController() {
     setSuccessMsg("");
 
     try {
-      const response = await fetch(getBackendUrl("/api/settings/iit-seats"), {
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Admin-Password": "Admin@VBHS2026"
-        },
-        body: JSON.stringify({
-          className,
-          total: config.total,
-          allocated: config.allocated
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error(await response.text() || "Failed to update IIT seats");
-      }
+      await updateIITSeatsConfig(className, config.total, config.allocated);
 
       setSuccessMsg(`Successfully applied and synced IIT changes for ${className}!`);
       setPendingIITChanges(prev => ({ ...prev, [className]: false }));

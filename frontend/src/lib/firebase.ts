@@ -1,4 +1,5 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
+import { getAuth, Auth } from "firebase/auth";
 import { Capacitor } from "@capacitor/core";
 import { 
   initializeFirestore,
@@ -65,12 +66,14 @@ export const isFirebaseConfigured = !!(
 
 // Initialize Firebase App & Firestore with Offline Persistence (Disk Caching)
 let app;
+let auth: Auth | null = null;
 let db: any = null;
 let storage: any = null;
 
 if (isFirebaseConfigured) {
   try {
     app = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
+    auth = getAuth(app);
     
     // Enable native Firestore offline persistence (disk caching)
     db = initializeFirestore(app, {
@@ -88,7 +91,7 @@ if (isFirebaseConfigured) {
   console.warn("Firebase credentials not configured. Falling back to local/localStorage mock database.");
 }
 
-export { db, storage };
+export { auth, db, storage };
 
 // --- Local Storage Fallback Database ---
 const MOCK_ADMISSIONS_KEY = "vbhs_admin_mock_admissions";
@@ -192,14 +195,16 @@ const DEFAULT_MOCK_MESSAGES: ContactMessage[] = [
 ];
 
 // Ensure initial local storage is set up
-if (!localStorage.getItem(MOCK_ADMISSIONS_KEY)) {
-  localStorage.setItem(MOCK_ADMISSIONS_KEY, JSON.stringify(DEFAULT_MOCK_ADMISSIONS));
-}
-if (!localStorage.getItem(MOCK_SEATS_KEY)) {
-  localStorage.setItem(MOCK_SEATS_KEY, JSON.stringify(DEFAULT_MOCK_SEATS));
-}
-if (!localStorage.getItem(MOCK_MESSAGES_KEY)) {
-  localStorage.setItem(MOCK_MESSAGES_KEY, JSON.stringify(DEFAULT_MOCK_MESSAGES));
+if (typeof window !== "undefined" && typeof localStorage !== "undefined") {
+  if (!localStorage.getItem(MOCK_ADMISSIONS_KEY)) {
+    localStorage.setItem(MOCK_ADMISSIONS_KEY, JSON.stringify(DEFAULT_MOCK_ADMISSIONS));
+  }
+  if (!localStorage.getItem(MOCK_SEATS_KEY)) {
+    localStorage.setItem(MOCK_SEATS_KEY, JSON.stringify(DEFAULT_MOCK_SEATS));
+  }
+  if (!localStorage.getItem(MOCK_MESSAGES_KEY)) {
+    localStorage.setItem(MOCK_MESSAGES_KEY, JSON.stringify(DEFAULT_MOCK_MESSAGES));
+  }
 }
 
 // Helper to fire updates
@@ -213,18 +218,49 @@ const triggerStorageUpdate = (key: string) => {
  * Utility to resolve backend URL dynamically based on whether running in browser or native Capacitor APK
  */
 export function getBackendUrl(path: string): string {
-  const defaultIp = "192.168.1.116"; // PC's current local IP
-  if (typeof window !== "undefined" && window.location) {
-    const hostname = window.location.hostname;
-    const isNative = Capacitor.isNativePlatform();
-    if (!isNative && (hostname === "localhost" || hostname === "127.0.0.1")) {
-      return `http://localhost:8000${path}`;
+  const normalizedPath = path ? (path.startsWith("/") ? path : `/${path}`) : "";
+  const envBaseUrl = (import.meta.env.VITE_API_BASE_URL || "").trim().replace(/\/+$/, "");
+
+  if (Capacitor.isNativePlatform()) {
+    let savedServerUrl = "";
+    if (typeof window !== "undefined" && typeof localStorage !== "undefined") {
+      savedServerUrl = (localStorage.getItem("vbhs_server_url") || "").trim().replace(/\/+$/, "");
     }
-    if (hostname && hostname !== "localhost" && hostname !== "127.0.0.1") {
-      return `http://${hostname}:8000${path}`;
+    const nativeBase = savedServerUrl || envBaseUrl;
+    return nativeBase ? `${nativeBase}${normalizedPath}` : normalizedPath;
+  }
+
+  return envBaseUrl ? `${envBaseUrl}${normalizedPath}` : normalizedPath;
+}
+
+/**
+ * Build auth headers for admin API calls using a live Firebase ID token and/or stored admin password
+ */
+export async function getAdminAuthHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+
+  if (isFirebaseConfigured && auth?.currentUser) {
+    try {
+      const token = await auth.currentUser.getIdToken();
+      if (token) {
+        headers["Authorization"] = `Bearer ${token}`;
+      }
+    } catch (e) {
+      console.warn("Failed to obtain Firebase ID token:", e);
     }
   }
-  return `http://${defaultIp}:8000${path}`;
+
+  if (typeof window !== "undefined") {
+    const storedPassword =
+      (typeof sessionStorage !== "undefined" && sessionStorage.getItem("vbhs_admin_password")) ||
+      (typeof localStorage !== "undefined" && localStorage.getItem("vbhs_admin_password")) ||
+      "";
+    if (storedPassword) {
+      headers["X-Admin-Password"] = storedPassword;
+    }
+  }
+
+  return headers;
 }
 
 /**
@@ -303,11 +339,12 @@ export async function updateAdmissionStatus(id: string, status: "Pending Review"
     await updateDoc(docRef, { status });
   } else {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(getBackendUrl("/api/admin/update-admission-status"), {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
-          "Authorization": "Bearer mock-admin-token"
+          ...authHeaders
         },
         body: JSON.stringify({ id, status })
       });
@@ -340,11 +377,12 @@ export async function deleteAdmissionApplication(id: string): Promise<void> {
     await deleteDoc(docRef);
   } else {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(getBackendUrl("/api/admin/delete-admission"), {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
-          "Authorization": "Bearer mock-admin-token"
+          ...authHeaders
         },
         body: JSON.stringify({ id })
       });
@@ -443,8 +481,9 @@ export function subscribeToContactMessages(callback: (messages: ContactMessage[]
     let active = true;
     const poll = async () => {
       try {
+        const authHeaders = await getAdminAuthHeaders();
         const response = await fetch(getBackendUrl("/api/admin/messages"), {
-          headers: { "Authorization": "Bearer mock-admin-token" }
+          headers: authHeaders
         });
         if (response.ok && active) {
           const data = await response.json();
@@ -500,11 +539,12 @@ export async function deleteContactMessage(id: string): Promise<void> {
     await deleteDoc(docRef);
   } else {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(getBackendUrl("/api/admin/delete-message"), {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
-          "Authorization": "Bearer mock-admin-token"
+          ...authHeaders
         },
         body: JSON.stringify({ id })
       });
@@ -570,8 +610,9 @@ export function subscribeToAdmissions(callback: (admissions: StudentAdmission[])
     let active = true;
     const poll = async () => {
       try {
+        const authHeaders = await getAdminAuthHeaders();
         const response = await fetch(getBackendUrl("/api/admin/admissions"), {
-          headers: { "Authorization": "Bearer mock-admin-token" }
+          headers: authHeaders
         });
         if (response.ok && active) {
           const data = await response.json();
@@ -709,11 +750,12 @@ export async function updateClassSeats(
     }, { merge: true });
   } else {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(getBackendUrl("/api/admin/update-seats"), {
         method: "POST",
         headers: { 
           "Content-Type": "application/json",
-          "Authorization": "Bearer mock-admin-token"
+          ...authHeaders
         },
         body: JSON.stringify({ className, seats, status })
       });
@@ -754,10 +796,6 @@ const DEFAULT_MOCK_SETTINGS: AppSettings = {
 
 const MOCK_SETTINGS_KEY = "vbhs_admin_mock_settings";
 
-if (!localStorage.getItem(MOCK_SETTINGS_KEY)) {
-  localStorage.setItem(MOCK_SETTINGS_KEY, JSON.stringify(DEFAULT_MOCK_SETTINGS));
-}
-
 export interface GalleryMemory {
   id: string;
   fullName: string;
@@ -770,8 +808,13 @@ export interface GalleryMemory {
 
 const MOCK_MEMORIES_KEY = "vbhs_admin_mock_memories";
 
-if (!localStorage.getItem(MOCK_MEMORIES_KEY)) {
-  localStorage.setItem(MOCK_MEMORIES_KEY, "[]");
+if (typeof window !== "undefined" && typeof localStorage !== "undefined") {
+  if (!localStorage.getItem(MOCK_SETTINGS_KEY)) {
+    localStorage.setItem(MOCK_SETTINGS_KEY, JSON.stringify(DEFAULT_MOCK_SETTINGS));
+  }
+  if (!localStorage.getItem(MOCK_MEMORIES_KEY)) {
+    localStorage.setItem(MOCK_MEMORIES_KEY, "[]");
+  }
 }
 
 /**
@@ -847,11 +890,12 @@ export async function updateAppSettings(settings: AppSettings): Promise<void> {
     await setDoc(docRef, settings, { merge: true });
   } else {
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(getBackendUrl("/api/admin/settings"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": "Bearer mock-admin-token"
+          ...authHeaders
         },
         body: JSON.stringify(settings)
       });
@@ -911,12 +955,25 @@ export async function submitGalleryMemory(data: Omit<GalleryMemory, "id" | "subm
   }
 }
 
-export interface IITSeatsConfig {
-  total_iit_seats: number;
-  allocated_iit_seats: number;
+export interface IITClassConfig {
+  total: number;
+  allocated: number;
 }
 
-export async function getIITSeatsConfig(): Promise<IITSeatsConfig> {
+export interface SchoolIITSeatsConfig {
+  [className: string]: IITClassConfig;
+}
+
+export type IITSeatsConfig = SchoolIITSeatsConfig;
+
+export const DEFAULT_IIT_SEATS: SchoolIITSeatsConfig = {
+  "Class 6": { total: 10, allocated: 0 },
+  "Class 7": { total: 10, allocated: 0 },
+  "Class 8": { total: 10, allocated: 0 },
+  "Class 9": { total: 10, allocated: 0 }
+};
+
+export async function getIITSeatsConfig(): Promise<SchoolIITSeatsConfig> {
   try {
     const response = await fetch(getBackendUrl("/api/settings/iit-seats"), {
       method: "GET",
@@ -930,27 +987,31 @@ export async function getIITSeatsConfig(): Promise<IITSeatsConfig> {
   } catch (e) {
     console.warn("Failed to fetch IIT seats, fallback to defaults:", e);
   }
-  return { total_iit_seats: 10, allocated_iit_seats: 0 };
+  return DEFAULT_IIT_SEATS;
 }
 
-export async function updateIITSeatsConfig(total: number, allocated?: number): Promise<void> {
-  try {
-    const body: any = { total_iit_seats: total };
-    if (allocated !== undefined) {
-      body.allocated_iit_seats = allocated;
-    }
-    const response = await fetch(getBackendUrl("/api/settings/iit-seats"), {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Admin-Password": "Admin@VBHS2026"
-      },
-      body: JSON.stringify(body)
-    });
-    if (response.ok) {
-      return;
-    }
-  } catch (e) {
-    console.warn("Failed to update IIT seats:", e);
+export async function updateIITSeatsConfig(
+  className: string,
+  total: number,
+  allocated?: number
+): Promise<void> {
+  const authHeaders = await getAdminAuthHeaders();
+  const body: { className: string; total: number; allocated?: number } = {
+    className,
+    total
+  };
+  if (allocated !== undefined) {
+    body.allocated = allocated;
+  }
+  const response = await fetch(getBackendUrl("/api/settings/iit-seats"), {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders
+    },
+    body: JSON.stringify(body)
+  });
+  if (!response.ok) {
+    throw new Error((await response.text()) || "Failed to update IIT seats");
   }
 }

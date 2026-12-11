@@ -1,279 +1,797 @@
 import os
+import io
+import re
+import hmac
 import json
 import datetime
+import threading
 from flask import Flask, request, jsonify, send_file
 from flask_cors import CORS
-import threading
 
-# Import python-docx for document generation
+# Import python-docx for dynamic in-memory document generation
 try:
     import docx
 except ImportError:
     docx = None
 
-# Import google-generativeai for chatbot proxy
+# Import google-genai for chatbot proxy
 try:
-    import google.generativeai as genai
+    from google import genai
+    from google.genai import types as genai_types
 except ImportError:
     genai = None
+    genai_types = None
+
+import firebase_admin
+from firebase_admin import auth, credentials, firestore
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}})
 
-# Initialize Firebase Admin SDK for auth token verification
-import firebase_admin
-from firebase_admin import auth
+# Configure CORS for live Vercel deployment, custom CORS_ORIGINS, and Capacitor Android WebView origins
+ALLOWED_CORS_ORIGINS = [
+    "https://localhost",
+    "http://localhost",
+    "capacitor://localhost",
+    re.compile(r"^https://.*\.vercel\.app$"),
+    re.compile(r"^http://(localhost|127\.0\.0\.1)(:\d+)?$"),
+]
+
+for env_var in ("CORS_ORIGINS", "FRONTEND_URL", "VERCEL_URL"):
+    raw_val = os.environ.get(env_var, "").strip()
+    if not raw_val:
+        continue
+    for item in raw_val.split(","):
+        origin = item.strip().rstrip("/")
+        if not origin:
+            continue
+        if env_var == "VERCEL_URL" and not origin.startswith("http"):
+            origin = f"https://{origin}"
+        if origin not in ALLOWED_CORS_ORIGINS:
+            ALLOWED_CORS_ORIGINS.append(origin)
+
+CORS(
+    app,
+    resources={r"/*": {"origins": ALLOWED_CORS_ORIGINS}},
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Password"],
+    methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+)
+
+# Initialize Firebase Admin SDK from FIREBASE_SERVICE_ACCOUNT_JSON env var or local credentials
+firestore_db = None
 
 try:
-    firebase_admin.get_app()
+    firebase_app = firebase_admin.get_app()
 except ValueError:
-    try:
-        firebase_admin.initialize_app()
-        print("Firebase Admin SDK initialized successfully.")
-    except Exception as e:
-        print(f"Warning: Firebase Admin SDK could not be initialized: {e}")
+    firebase_app = None
+    sa_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if sa_json:
+        try:
+            sa_info = json.loads(sa_json)
+            cred = credentials.Certificate(sa_info)
+            firebase_app = firebase_admin.initialize_app(cred)
+            print("Firebase Admin SDK initialized from FIREBASE_SERVICE_ACCOUNT_JSON.")
+        except Exception as e:
+            print(f"Warning: Failed to initialize Firebase Admin from FIREBASE_SERVICE_ACCOUNT_JSON: {e}")
+    else:
+        try:
+            firebase_app = firebase_admin.initialize_app()
+            print("Firebase Admin SDK initialized with default credentials.")
+        except Exception as e:
+            print(f"Warning: Firebase Admin SDK could not be initialized: {e}")
 
-# Thread safety lock for seats.json
-file_lock = threading.Lock()
+if firebase_app is not None:
+    try:
+        # Only bind Firestore client when credentials / project configuration exist
+        if (
+            os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+            or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+            or firebase_app.project_id
+        ):
+            firestore_db = firestore.client(app=firebase_app)
+            print("Cloud Firestore client initialized successfully.")
+    except Exception as e:
+        firestore_db = None
+        print(f"Warning: Cloud Firestore unavailable, using local/tmp storage: {e}")
+
+# Re-entrant thread safety lock for file and state operations
+file_lock = threading.RLock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-SEATS_FILE = os.path.join(BASE_DIR, "seats.json")
-DOCX_FILE = os.path.join(BASE_DIR, "Admissions_2026.docx")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "Admin@VBHS2026")
-SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+TMP_DATA_DIR = os.path.join("/tmp", "vbhs_data")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
-def load_settings():
-    default_settings = {
-        "iit_seats": {
-            "Class 6": { "total": 10, "allocated": 0 },
-            "Class 7": { "total": 10, "allocated": 0 },
-            "Class 8": { "total": 10, "allocated": 0 },
-            "Class 9": { "total": 10, "allocated": 0 }
-        },
-        "approvePublicGalleryPosts": True
-    }
-    if not os.path.exists(SETTINGS_FILE):
-        return default_settings
-    try:
-        with open(SETTINGS_FILE, "r") as f:
-            data = json.load(f)
-            # Ensure keys exist
-            if "iit_seats" not in data:
-                data["iit_seats"] = {
-                    "Class 6": { "total": 10, "allocated": 0 },
-                    "Class 7": { "total": 10, "allocated": 0 },
-                    "Class 8": { "total": 10, "allocated": 0 },
-                    "Class 9": { "total": 10, "allocated": 0 }
-                }
-            if "approvePublicGalleryPosts" not in data:
-                data["approvePublicGalleryPosts"] = True
-            return data
-    except Exception:
-        return default_settings
-
-def save_settings(settings):
-    try:
-        with open(SETTINGS_FILE, "w") as f:
-            json.dump(settings, f, indent=2)
-        return True
-    except Exception:
-        return False
-
-# Classes list validation
 VALID_CLASSES = [
-    "LKG", "UKG", 
+    "LKG", "UKG",
     "Class 1", "Class 2", "Class 3", "Class 4", "Class 5",
     "Class 6", "Class 7", "Class 8", "Class 9", "Class 10"
 ]
 
-DEFAULT_SEATS_MAP = {
-    "LKG": { "availableSeats": 5, "status": "Seats Filling Fast" },
-    "UKG": { "availableSeats": 0, "status": "House Full" },
-    "Class 1": { "availableSeats": 20, "status": "Admissions Open" },
-    "Class 2": { "availableSeats": 12, "status": "Admissions Open" },
-    "Class 3": { "availableSeats": 8, "status": "Admissions Open" },
-    "Class 4": { "availableSeats": 2, "status": "Seats Filling Fast" },
-    "Class 5": { "availableSeats": 15, "status": "Admissions Open" },
-    "Class 6": { "availableSeats": 10, "status": "Admissions Open" },
-    "Class 7": { "availableSeats": 25, "status": "Admissions Open" },
-    "Class 8": { "availableSeats": 3, "status": "Seats Filling Fast" },
-    "Class 9": { "availableSeats": 0, "status": "House Full" },
-    "Class 10": { "availableSeats": 0, "status": "House Full" }
+DEFAULT_IIT_SEATS = {
+    "Class 6": {"total": 10, "allocated": 0},
+    "Class 7": {"total": 10, "allocated": 0},
+    "Class 8": {"total": 10, "allocated": 0},
+    "Class 9": {"total": 10, "allocated": 0},
 }
 
-def load_seats():
-    with file_lock:
-        if not os.path.exists(SEATS_FILE):
-            with open(SEATS_FILE, "w") as f:
-                json.dump(DEFAULT_SEATS_MAP, f, indent=2)
-            return DEFAULT_SEATS_MAP
-        
-        try:
-            with open(SEATS_FILE, "r") as f:
-                data = json.load(f)
-                # Convert old format to new format if needed
-                first_val = next(iter(data.values()))
-                if isinstance(first_val, int):
-                    converted = {}
-                    for cls, count in data.items():
-                        status = "Admissions Open"
-                        if count == 0:
-                            status = "House Full"
-                        elif count <= 5:
-                            status = "Seats Filling Fast"
-                        converted[cls] = { "availableSeats": count, "status": status }
-                    with open(SEATS_FILE, "w") as f:
-                        json.dump(converted, f, indent=2)
-                    return converted
-                return data
-        except Exception:
-            with open(SEATS_FILE, "w") as f:
-                json.dump(DEFAULT_SEATS_MAP, f, indent=2)
-            return DEFAULT_SEATS_MAP
+DEFAULT_SEATS_MAP = {
+    "LKG": {"availableSeats": 5, "status": "Seats Filling Fast"},
+    "UKG": {"availableSeats": 0, "status": "House Full"},
+    "Class 1": {"availableSeats": 20, "status": "Admissions Open"},
+    "Class 2": {"availableSeats": 12, "status": "Admissions Open"},
+    "Class 3": {"availableSeats": 8, "status": "Admissions Open"},
+    "Class 4": {"availableSeats": 2, "status": "Seats Filling Fast"},
+    "Class 5": {"availableSeats": 15, "status": "Admissions Open"},
+    "Class 6": {"availableSeats": 10, "status": "Admissions Open"},
+    "Class 7": {"availableSeats": 25, "status": "Admissions Open"},
+    "Class 8": {"availableSeats": 3, "status": "Seats Filling Fast"},
+    "Class 9": {"availableSeats": 0, "status": "House Full"},
+    "Class 10": {"availableSeats": 0, "status": "House Full"},
+}
 
-def save_seats(seats):
-    with file_lock:
-        with open(SEATS_FILE, "w") as f:
-            json.dump(seats, f, indent=2)
+INITIAL_ADMISSIONS = [
+    {
+        "id": "adm_001",
+        "studentName": "Aditya Vardhan",
+        "guardianName": "Ramesh Babu",
+        "phone": "+91 98450 12345",
+        "grade": "Class 6",
+        "submissionDate": "2026-05-28T09:15:00Z",
+        "photoUrl": "https://images.unsplash.com/photo-1597524490812-70b741040854?auto=format&fit=crop&q=80&w=300",
+        "birthDate": "2014-11-05",
+        "email": "ramesh.b@gmail.com",
+        "address": "12-34-A, Nehru Bazar, Madanapalle",
+        "status": "Pending Review",
+    },
+    {
+        "id": "adm_002",
+        "studentName": "Meera Krishnan",
+        "guardianName": "Krishnan Nair",
+        "phone": "+91 94440 56789",
+        "grade": "Class 1",
+        "submissionDate": "2026-05-27T14:30:00Z",
+        "photoUrl": "https://images.unsplash.com/photo-1544717305-2782549b5136?auto=format&fit=crop&q=80&w=300",
+        "birthDate": "2020-04-10",
+        "email": "krishnan.nair@hotmail.com",
+        "address": "SF-4, Green Meadows, Kadiri Road, Madanapalle",
+        "status": "Pending Review",
+    },
+]
 
+INITIAL_CONTACT_MESSAGES = [
+    {
+        "id": "msg_001",
+        "name": "Kiran Kumar",
+        "email": "kiran@gmail.com",
+        "phone": "+91 9988776655",
+        "subject": "Admission Fees Inquiry",
+        "message": "Could you please share the fee structure for Class 5 admission for the academic year 2026?",
+        "timestamp": "2026-05-30T10:00:00Z",
+    },
+    {
+        "id": "msg_002",
+        "name": "Saritha Reddy",
+        "email": "saritha@outlook.com",
+        "phone": "+91 9876543210",
+        "subject": "School Transport Route",
+        "message": "Does the school bus route cover the Kadiri Road area? Please let me know.",
+        "timestamp": "2026-05-29T15:30:00Z",
+    },
+]
+
+SEATS_FILE = os.path.join(BASE_DIR, "seats.json")
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 ADMISSIONS_FILE = os.path.join(BASE_DIR, "admissions.json")
+CONTACT_MESSAGES_FILE = os.path.join(BASE_DIR, "contact_messages.json")
+DOCX_FILE = os.path.join(BASE_DIR, "Admissions_2026.docx")
 
-def load_admissions():
-    with file_lock:
-        if not os.path.exists(ADMISSIONS_FILE):
-            initial_admissions = [
-                {
-                    "id": "adm_001",
-                    "studentName": "Aditya Vardhan",
-                    "guardianName": "Ramesh Babu",
-                    "phone": "+91 98450 12345",
-                    "grade": "Class 6",
-                    "submissionDate": "2026-05-28T09:15:00Z",
-                    "photoUrl": "https://images.unsplash.com/photo-1597524490812-70b741040854?auto=format&fit=crop&q=80&w=300",
-                    "birthDate": "2014-11-05",
-                    "email": "ramesh.b@gmail.com",
-                    "address": "12-34-A, Nehru Bazar, Madanapalle",
-                    "status": "Pending Review"
-                },
-                {
-                    "id": "adm_002",
-                    "studentName": "Meera Krishnan",
-                    "guardianName": "Krishnan Nair",
-                    "phone": "+91 94440 56789",
-                    "grade": "Class 1",
-                    "submissionDate": "2026-05-27T14:30:00Z",
-                    "photoUrl": "https://images.unsplash.com/photo-1544717305-2782549b5136?auto=format&fit=crop&q=80&w=300",
-                    "birthDate": "2020-04-10",
-                    "email": "krishnan.nair@hotmail.com",
-                    "address": "SF-4, Green Meadows, Kadiri Road, Madanapalle",
-                    "status": "Pending Review"
-                }
-            ]
-            with open(ADMISSIONS_FILE, "w") as f:
-                json.dump(initial_admissions, f, indent=2)
-            return initial_admissions
+_seeded_collections = set()
+
+
+# --- Local / Read-Only /tmp Storage Helpers ---
+
+def _resolve_read_path(filename):
+    tmp_path = os.path.join(TMP_DATA_DIR, filename)
+    if os.path.exists(tmp_path):
+        return tmp_path
+    return os.path.join(BASE_DIR, filename)
+
+
+def _read_bundled_json(filename, default_value):
+    path = os.path.join(BASE_DIR, filename)
+    if os.path.exists(path):
         try:
-            with open(ADMISSIONS_FILE, "r") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
-            return []
+            pass
+    return default_value
 
-def save_admissions(admissions):
-    with file_lock:
-        with open(ADMISSIONS_FILE, "w") as f:
-            json.dump(admissions, f, indent=2)
 
-def append_admission_to_docx(data):
-    if not docx:
-        print("Warning: python-docx not installed, skipping DOCX save.")
+def _read_bundled_text(filename, default_value=""):
+    path = os.path.join(BASE_DIR, filename)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return f.read()
+        except Exception:
+            pass
+    return default_value
+
+
+def _write_text_safe(filename, content):
+    primary_path = os.path.join(BASE_DIR, filename)
+    try:
+        with open(primary_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return True
+    except OSError:
+        os.makedirs(TMP_DATA_DIR, exist_ok=True)
+        tmp_path = os.path.join(TMP_DATA_DIR, filename)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return True
+
+
+def _write_json_safe(filename, data):
+    return _write_text_safe(filename, json.dumps(data, indent=2))
+
+
+def _read_json_safe(filename, default_value):
+    path = _resolve_read_path(filename)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return default_value
+    return default_value
+
+
+# --- Firestore Seeding Helpers ---
+
+def _ensure_collection_seeded(collection_name, filename, default_items):
+    if firestore_db is None or collection_name in _seeded_collections:
         return
 
     with file_lock:
-        doc_exists = os.path.exists(DOCX_FILE)
-        if doc_exists:
+        if collection_name in _seeded_collections:
+            return
+        try:
+            seed_ref = firestore_db.collection("school_config").document("seed_status")
+            seed_snap = seed_ref.get()
+            seed_flag = f"{collection_name}_seeded"
+            if seed_snap.exists and seed_snap.to_dict().get(seed_flag):
+                _seeded_collections.add(collection_name)
+                return
+
+            col_ref = firestore_db.collection(collection_name)
+            existing = list(col_ref.limit(1).stream())
+            if not existing:
+                seed_items = _read_bundled_json(filename, default_items)
+                if isinstance(seed_items, list) and seed_items:
+                    for i in range(0, len(seed_items), 400):
+                        batch = firestore_db.batch()
+                        for idx, item in enumerate(seed_items[i : i + 400]):
+                            if not isinstance(item, dict):
+                                continue
+                            doc_id = str(item.get("id") or f"{collection_name}_{i + idx}")
+                            doc_payload = dict(item)
+                            doc_payload["id"] = doc_id
+                            batch.set(col_ref.document(doc_id), doc_payload)
+                        batch.commit()
+
+            seed_ref.set({seed_flag: True}, merge=True)
+            _seeded_collections.add(collection_name)
+        except Exception as e:
+            print(f"Warning: Failed seeding Firestore collection {collection_name}: {e}")
+
+
+# --- Settings Dataset ---
+
+def _normalize_settings(data):
+    if not isinstance(data, dict):
+        data = {}
+    if "iit_seats" not in data or not isinstance(data["iit_seats"], dict):
+        data["iit_seats"] = json.loads(json.dumps(DEFAULT_IIT_SEATS))
+    if "approvePublicGalleryPosts" not in data:
+        data["approvePublicGalleryPosts"] = True
+    return data
+
+
+def load_settings():
+    with file_lock:
+        default_settings = _normalize_settings({})
+        if firestore_db is not None:
             try:
-                doc = docx.Document(DOCX_FILE)
+                doc_ref = firestore_db.collection("school_config").document("settings")
+                snap = doc_ref.get()
+                if snap.exists:
+                    return _normalize_settings(snap.to_dict())
+                seeded = _normalize_settings(_read_bundled_json("settings.json", default_settings))
+                doc_ref.set(seeded)
+                return seeded
+            except Exception as e:
+                print(f"Warning: Firestore load_settings failed, falling back: {e}")
+
+        if not os.path.exists(_resolve_read_path("settings.json")):
+            return default_settings
+        data = _read_json_safe("settings.json", default_settings)
+        return _normalize_settings(data)
+
+
+def save_settings(settings):
+    with file_lock:
+        normalized = _normalize_settings(settings)
+        if firestore_db is not None:
+            try:
+                firestore_db.collection("school_config").document("settings").set(normalized, merge=True)
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore save_settings failed, falling back: {e}")
+
+        try:
+            return _write_json_safe("settings.json", normalized)
+        except Exception:
+            return False
+
+
+# --- Seats Dataset ---
+
+def _normalize_seats(data):
+    if not isinstance(data, dict) or len(data) == 0:
+        return None
+    first_val = next(iter(data.values()))
+    if isinstance(first_val, int):
+        converted = {}
+        for cls, count in data.items():
+            status = "Admissions Open"
+            if count == 0:
+                status = "House Full"
+            elif count <= 5:
+                status = "Seats Filling Fast"
+            converted[cls] = {"availableSeats": count, "status": status}
+        return converted
+    return data
+
+
+def load_seats():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                doc_ref = firestore_db.collection("school_config").document("seats")
+                snap = doc_ref.get()
+                if snap.exists:
+                    normalized = _normalize_seats(snap.to_dict())
+                    if normalized is not None:
+                        return normalized
+                bundled = _normalize_seats(_read_bundled_json("seats.json", DEFAULT_SEATS_MAP))
+                seeded = bundled if bundled is not None else json.loads(json.dumps(DEFAULT_SEATS_MAP))
+                doc_ref.set(seeded)
+                return seeded
+            except Exception as e:
+                print(f"Warning: Firestore load_seats failed, falling back: {e}")
+
+        read_path = _resolve_read_path("seats.json")
+        if not os.path.exists(read_path):
+            seeded = json.loads(json.dumps(DEFAULT_SEATS_MAP))
+            try:
+                _write_json_safe("seats.json", seeded)
             except Exception:
-                # If file is corrupted or unreadable, create a new one
-                doc = docx.Document()
-                doc.add_heading("Vijaya Bharathi School - Admissions 2026", 0)
-                doc_exists = False
-        else:
-            doc = docx.Document()
-            doc.add_heading("Vijaya Bharathi School - Admissions 2026", 0)
+                pass
+            return seeded
 
-        # Find or create table
-        table = None
-        if doc_exists and len(doc.tables) > 0:
-            table = doc.tables[0]
-        else:
-            # Create a table with 7 columns
-            table = doc.add_table(rows=1, cols=7)
-            hdr_cells = table.rows[0].cells
-            hdr_cells[0].text = "Date/Time"
-            hdr_cells[1].text = "Student Name"
-            hdr_cells[2].text = "Parent Name"
-            hdr_cells[3].text = "Phone Number"
-            hdr_cells[4].text = "Class Applied"
-            hdr_cells[5].text = "Email"
-            hdr_cells[6].text = "Address"
+        try:
+            with open(read_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            normalized = _normalize_seats(data)
+            if normalized is None:
+                seeded = json.loads(json.dumps(DEFAULT_SEATS_MAP))
+                _write_json_safe("seats.json", seeded)
+                return seeded
+            if normalized != data:
+                _write_json_safe("seats.json", normalized)
+            return normalized
+        except Exception:
+            seeded = json.loads(json.dumps(DEFAULT_SEATS_MAP))
+            try:
+                _write_json_safe("seats.json", seeded)
+            except Exception:
+                pass
+            return seeded
 
-            # Stylize header (optional, simple bolding)
-            for cell in hdr_cells:
-                for paragraph in cell.paragraphs:
-                    for run in paragraph.runs:
-                        run.font.bold = True
 
-        # Append row
-        row_cells = table.add_row().cells
-        row_cells[0].text = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        row_cells[1].text = str(data.get("studentName", ""))
-        row_cells[2].text = str(data.get("parentName", ""))
-        row_cells[3].text = str(data.get("parentPhone", ""))
-        row_cells[4].text = str(data.get("className", ""))
-        row_cells[5].text = str(data.get("email", ""))
-        row_cells[6].text = str(data.get("address", ""))
+def save_seats(seats):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                firestore_db.collection("school_config").document("seats").set(seats)
+                return
+            except Exception as e:
+                print(f"Warning: Firestore save_seats failed, falling back: {e}")
 
-        doc.save(DOCX_FILE)
+        _write_json_safe("seats.json", seats)
+
+
+# --- Admissions Dataset ---
+
+def load_admissions():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("admissions", "admissions.json", INITIAL_ADMISSIONS)
+                records = []
+                for doc_snap in firestore_db.collection("admissions").stream():
+                    item = doc_snap.to_dict() or {}
+                    item.setdefault("id", doc_snap.id)
+                    records.append(item)
+                records.sort(key=lambda x: str(x.get("submissionDate", "")), reverse=True)
+                return records
+            except Exception as e:
+                print(f"Warning: Firestore load_admissions failed, falling back: {e}")
+
+        read_path = _resolve_read_path("admissions.json")
+        if not os.path.exists(read_path):
+            seeded = json.loads(json.dumps(INITIAL_ADMISSIONS))
+            try:
+                _write_json_safe("admissions.json", seeded)
+            except Exception:
+                pass
+            return seeded
+
+        data = _read_json_safe("admissions.json", [])
+        return data if isinstance(data, list) else []
+
+
+def save_admissions(admissions):
+    with file_lock:
+        _write_json_safe("admissions.json", admissions)
+
+
+def add_admission_record(new_record):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("admissions", "admissions.json", INITIAL_ADMISSIONS)
+                firestore_db.collection("admissions").document(new_record["id"]).set(new_record)
+                return
+            except Exception as e:
+                print(f"Warning: Firestore add_admission_record failed, falling back: {e}")
+
+        admissions = load_admissions()
+        admissions.insert(0, new_record)
+        save_admissions(admissions)
+
+
+def update_admission_status_record(admission_id, new_status):
+    with file_lock:
+        admissions = load_admissions()
+        target_adm = next((adm for adm in admissions if adm.get("id") == admission_id), None)
+        if not target_adm:
+            return False, None
+
+        old_status = target_adm.get("status", "Pending Review")
+        if old_status != new_status and target_adm.get("stream") == "IIT_FOUNDATION":
+            grade = target_adm.get("grade")
+            if new_status == "Approved" and old_status != "Approved":
+                settings = load_settings()
+                iit_map = settings.setdefault("iit_seats", {})
+                class_iit = iit_map.setdefault(grade, {"total": 10, "allocated": 0})
+                total = class_iit.get("total", 10)
+                allocated = class_iit.get("allocated", 0)
+                if allocated >= total:
+                    return None, f"Cannot approve: IIT Foundation track seats are full for {grade}"
+                class_iit["allocated"] = allocated + 1
+                save_settings(settings)
+            elif old_status == "Approved" and new_status != "Approved":
+                settings = load_settings()
+                iit_map = settings.setdefault("iit_seats", {})
+                class_iit = iit_map.setdefault(grade, {"total": 10, "allocated": 0})
+                allocated = class_iit.get("allocated", 0)
+                class_iit["allocated"] = max(0, allocated - 1)
+                save_settings(settings)
+
+        if firestore_db is not None:
+            try:
+                firestore_db.collection("admissions").document(admission_id).update({"status": new_status})
+                return True, None
+            except Exception as e:
+                print(f"Warning: Firestore update_admission_status failed, falling back: {e}")
+
+        target_adm["status"] = new_status
+        save_admissions(admissions)
+        return True, None
+
+
+def delete_admission_record(admission_id):
+    with file_lock:
+        admissions = load_admissions()
+        target_adm = next((adm for adm in admissions if adm.get("id") == admission_id), None)
+        if not target_adm:
+            return False
+
+        if target_adm.get("stream") == "IIT_FOUNDATION" and target_adm.get("status") == "Approved":
+            grade = target_adm.get("grade")
+            settings = load_settings()
+            iit_map = settings.setdefault("iit_seats", {})
+            class_iit = iit_map.setdefault(grade, {"total": 10, "allocated": 0})
+            allocated = class_iit.get("allocated", 0)
+            class_iit["allocated"] = max(0, allocated - 1)
+            save_settings(settings)
+
+        if firestore_db is not None:
+            try:
+                firestore_db.collection("admissions").document(admission_id).delete()
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore delete_admission failed, falling back: {e}")
+
+        remaining = [adm for adm in admissions if adm.get("id") != admission_id]
+        save_admissions(remaining)
+        return True
+
+
+# --- Website Data Dataset ---
+
+def load_website_data():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                doc_ref = firestore_db.collection("school_config").document("website_data")
+                snap = doc_ref.get()
+                if snap.exists:
+                    return str((snap.to_dict() or {}).get("content", ""))
+                seeded_text = _read_bundled_text("website_data.json", "")
+                doc_ref.set({"content": seeded_text})
+                return seeded_text
+            except Exception as e:
+                print(f"Warning: Firestore load_website_data failed, falling back: {e}")
+
+        path = _resolve_read_path("website_data.json")
+        if os.path.exists(path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return f.read()
+            except Exception:
+                pass
+        return ""
+
+
+def save_website_data(content):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                firestore_db.collection("school_config").document("website_data").set({"content": content})
+                return
+            except Exception as e:
+                print(f"Warning: Firestore save_website_data failed, falling back: {e}")
+
+        _write_text_safe("website_data.json", content)
+
+
+# --- Contact Messages Dataset ---
+
+def load_contact_messages():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("contact_messages", "contact_messages.json", INITIAL_CONTACT_MESSAGES)
+                messages = []
+                for doc_snap in firestore_db.collection("contact_messages").stream():
+                    item = doc_snap.to_dict() or {}
+                    item.setdefault("id", doc_snap.id)
+                    messages.append(item)
+                return messages
+            except Exception as e:
+                print(f"Warning: Firestore load_contact_messages failed, falling back: {e}")
+
+        read_path = _resolve_read_path("contact_messages.json")
+        if not os.path.exists(read_path):
+            seeded = json.loads(json.dumps(INITIAL_CONTACT_MESSAGES))
+            try:
+                _write_json_safe("contact_messages.json", seeded)
+            except Exception:
+                pass
+            return seeded
+
+        data = _read_json_safe("contact_messages.json", [])
+        return data if isinstance(data, list) else []
+
+
+def save_contact_messages(messages):
+    with file_lock:
+        _write_json_safe("contact_messages.json", messages)
+
+
+def add_contact_message_record(new_message):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("contact_messages", "contact_messages.json", INITIAL_CONTACT_MESSAGES)
+                firestore_db.collection("contact_messages").document(new_message["id"]).set(new_message)
+                return
+            except Exception as e:
+                print(f"Warning: Firestore add_contact_message failed, falling back: {e}")
+
+        messages = load_contact_messages()
+        messages.append(new_message)
+        save_contact_messages(messages)
+
+
+def delete_contact_message_record(message_id):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("contact_messages", "contact_messages.json", INITIAL_CONTACT_MESSAGES)
+                doc_ref = firestore_db.collection("contact_messages").document(message_id)
+                if not doc_ref.get().exists:
+                    return False
+                doc_ref.delete()
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore delete_contact_message failed, falling back: {e}")
+
+        messages = load_contact_messages()
+        filtered = [m for m in messages if m.get("id") != message_id]
+        if len(filtered) < len(messages):
+            save_contact_messages(filtered)
+            return True
+        return False
+
+
+# --- Gallery Memories Dataset ---
+
+def load_gallery_memories():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("gallery_memories", "gallery_memories.json", [])
+                memories = []
+                for doc_snap in firestore_db.collection("gallery_memories").stream():
+                    item = doc_snap.to_dict() or {}
+                    item.setdefault("id", doc_snap.id)
+                    memories.append(item)
+                return memories
+            except Exception as e:
+                print(f"Warning: Firestore load_gallery_memories failed, falling back: {e}")
+
+        data = _read_json_safe("gallery_memories.json", [])
+        return data if isinstance(data, list) else []
+
+
+def save_gallery_memories(memories):
+    with file_lock:
+        _write_json_safe("gallery_memories.json", memories)
+
+
+def add_gallery_memory_record(new_memory):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("gallery_memories", "gallery_memories.json", [])
+                firestore_db.collection("gallery_memories").document(new_memory["id"]).set(new_memory)
+                return
+            except Exception as e:
+                print(f"Warning: Firestore add_gallery_memory failed, falling back: {e}")
+
+        memories = load_gallery_memories()
+        memories.append(new_memory)
+        save_gallery_memories(memories)
+
+
+def update_gallery_memory_status_record(memory_id, new_status):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("gallery_memories", "gallery_memories.json", [])
+                doc_ref = firestore_db.collection("gallery_memories").document(memory_id)
+                if not doc_ref.get().exists:
+                    return False
+                doc_ref.update({"status": new_status})
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore update_gallery_memory failed, falling back: {e}")
+
+        memories = load_gallery_memories()
+        for m in memories:
+            if m.get("id") == memory_id:
+                m["status"] = new_status
+                save_gallery_memories(memories)
+                return True
+        return False
+
+
+def delete_gallery_memory_record(memory_id):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("gallery_memories", "gallery_memories.json", [])
+                doc_ref = firestore_db.collection("gallery_memories").document(memory_id)
+                if not doc_ref.get().exists:
+                    return False
+                doc_ref.delete()
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore delete_gallery_memory failed, falling back: {e}")
+
+        memories = load_gallery_memories()
+        new_memories = [m for m in memories if m.get("id") != memory_id]
+        if len(new_memories) < len(memories):
+            save_gallery_memories(new_memories)
+            return True
+        return False
+
+
+# --- Authentication Helpers ---
+
+def verify_auth_token():
+    auth_header = request.headers.get("Authorization")
+    if auth_header and auth_header.startswith("Bearer "):
+        token = auth_header.split("Bearer ", 1)[1].strip()
+        if not token:
+            return False, "Empty Bearer token"
+        try:
+            decoded_token = auth.verify_id_token(token)
+            return True, decoded_token
+        except Exception as e:
+            return False, f"Token verification failed: {str(e)}"
+
+    # Fallback: check server-configured ADMIN_PASSWORD via header/query/body
+    if ADMIN_PASSWORD:
+        body_password = None
+        if request.is_json:
+            body_password = (request.get_json(silent=True) or {}).get("adminPassword")
+        provided_password = (
+            request.headers.get("X-Admin-Password")
+            or request.args.get("adminPassword")
+            or body_password
+        )
+        if provided_password and hmac.compare_digest(str(provided_password), ADMIN_PASSWORD):
+            return True, "admin-password-user"
+
+    return False, "Missing or invalid authorization credentials"
+
+
+# --- API Routes ---
 
 @app.route("/api/seats/check", methods=["GET"])
 def check_seats():
     grade = request.args.get("class")
     track = request.args.get("track", "General")
-    
+
     if not grade:
         return jsonify({"error": "Missing class parameter"}), 400
-        
+
     if grade not in VALID_CLASSES:
         return jsonify({"error": f"Invalid class name: {grade}"}), 400
 
     seats = load_seats()
-    class_config = seats.get(grade, { "availableSeats": 0, "status": "House Full" })
+    class_config = seats.get(grade, {"availableSeats": 0, "status": "House Full"})
     standard_available = class_config.get("availableSeats", 0)
-    
+
     if standard_available <= 0:
         return jsonify({"available": False, "seats_left": 0})
-        
+
     if track == "IIT_FOUNDATION":
         settings = load_settings()
         iit_map = settings.get("iit_seats", {})
-        class_iit = iit_map.get(grade, { "total": 10, "allocated": 0 })
+        class_iit = iit_map.get(grade, {"total": 10, "allocated": 0})
         total_iit = class_iit.get("total", 10)
         allocated_iit = class_iit.get("allocated", 0)
         iit_available = max(0, total_iit - allocated_iit)
-        
+
         if iit_available <= 0:
             return jsonify({"available": False, "seats_left": 0})
-        
+
         return jsonify({"available": True, "seats_left": min(standard_available, iit_available)})
-        
+
     return jsonify({"available": True, "seats_left": standard_available})
 
-# API Routes
+
 @app.route("/api/seats", methods=["GET"])
 def get_seats():
     seats = load_seats()
     return jsonify(seats)
+
 
 @app.route("/api/submit-admission", methods=["POST"])
 def submit_admission():
@@ -298,94 +816,75 @@ def submit_admission():
     if grade not in VALID_CLASSES:
         return jsonify({"error": f"Invalid class name: {grade}"}), 400
 
-    # 1. Operational Check Sequence: Verify seat availability first
-    seats = load_seats()
-    class_config = seats.get(grade, { "availableSeats": 0, "status": "House Full" })
-    current_count = class_config.get("availableSeats", 0)
+    with file_lock:
+        # 1. Operational Check Sequence: Verify seat availability first
+        seats = load_seats()
+        class_config = seats.get(grade, {"availableSeats": 0, "status": "House Full"})
+        current_count = class_config.get("availableSeats", 0)
 
-    if current_count <= 0:
-        return jsonify({"error": f"Admissions Closed: No seats available in {grade}"}), 400
+        if current_count <= 0:
+            return jsonify({"error": f"Admissions Closed: No seats available in {grade}"}), 400
 
-    # 2. Operational Check Sequence: Verify IIT seat cap if stream is IIT_FOUNDATION
-    if stream == "IIT_FOUNDATION":
-        settings = load_settings()
-        iit_map = settings.get("iit_seats", {})
-        class_iit = iit_map.get(grade, { "total": 10, "allocated": 0 })
-        total_iit_seats = class_iit.get("total", 10)
-        allocated_iit_seats = class_iit.get("allocated", 0)
-        if allocated_iit_seats >= total_iit_seats:
-            return jsonify({"error": f"IIT Foundation track seats are full for {grade}"}), 400
+        # 2. Operational Check Sequence: Verify IIT seat cap if stream is IIT_FOUNDATION
+        if stream == "IIT_FOUNDATION":
+            settings = load_settings()
+            iit_map = settings.get("iit_seats", {})
+            class_iit = iit_map.get(grade, {"total": 10, "allocated": 0})
+            total_iit_seats = class_iit.get("total", 10)
+            allocated_iit_seats = class_iit.get("allocated", 0)
+            if allocated_iit_seats >= total_iit_seats:
+                return jsonify({"error": f"IIT Foundation track seats are full for {grade}"}), 400
 
-    # Decrement seat count
-    new_count = current_count - 1
-    new_status = class_config.get("status", "Admissions Open")
-    if new_count == 0:
-        new_status = "House Full"
-    elif new_count <= 5:
-        new_status = "Seats Filling Fast"
-        
-    seats[grade] = { "availableSeats": new_count, "status": new_status }
-    save_seats(seats)
+        # Decrement seat count
+        new_count = current_count - 1
+        new_status = class_config.get("status", "Admissions Open")
+        if new_count == 0:
+            new_status = "House Full"
+        elif new_count <= 5:
+            new_status = "Seats Filling Fast"
 
-    # Save to DOCX
-    append_admission_to_docx({
-        "studentName": student_name,
-        "parentName": guardian_name,
-        "parentPhone": phone,
-        "className": grade,
-        "email": email,
-        "address": address
-    })
+        seats[grade] = {"availableSeats": new_count, "status": new_status}
+        save_seats(seats)
 
-    # Save to admissions.json
-    admissions = load_admissions()
-    new_record = {
-        "id": f"adm_{int(datetime.datetime.now().timestamp() * 1000)}",
-        "studentName": student_name,
-        "guardianName": guardian_name,
-        "phone": phone,
-        "grade": grade,
-        "submissionDate": datetime.datetime.utcnow().isoformat() + "Z",
-        "photoUrl": photo_url,
-        "birthDate": birth_date,
-        "email": email,
-        "address": address,
-        "birthCertificateUrl": birth_cert_url,
-        "aadhaarUrl": aadhaar_url,
-        "transferCertificateUrl": tc_url,
-        "status": "Pending Review",
-        "stream": stream,
-        "fee": data.get("fee", ""),
-        "previousSchool": previous_school
-    }
-    admissions.insert(0, new_record)
-    save_admissions(admissions)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        new_record = {
+            "id": f"adm_{int(now_utc.timestamp() * 1000)}",
+            "studentName": student_name,
+            "guardianName": guardian_name,
+            "phone": phone,
+            "grade": grade,
+            "submissionDate": now_utc.isoformat().replace("+00:00", "Z"),
+            "photoUrl": photo_url,
+            "birthDate": birth_date,
+            "email": email,
+            "address": address,
+            "birthCertificateUrl": birth_cert_url,
+            "aadhaarUrl": aadhaar_url,
+            "transferCertificateUrl": tc_url,
+            "status": "Pending Review",
+            "stream": stream,
+            "fee": data.get("fee", ""),
+            "previousSchool": previous_school,
+        }
+        add_admission_record(new_record)
 
     return jsonify({
         "success": True,
         "message": f"Admission form submitted successfully for {student_name} in {grade}.",
-        "seats": seats
+        "seats": seats,
     })
+
 
 @app.route("/api/admin/update-seats", methods=["POST"])
 def update_seats():
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+
     data = request.json or {}
     class_name = data.get("className")
     seats_count = data.get("seats")
     status = data.get("status")
-    password = request.headers.get("X-Admin-Password") or data.get("adminPassword")
-
-    # Basic Admin Password Check
-    is_authorized = False
-    if password == ADMIN_PASSWORD:
-        is_authorized = True
-    else:
-        auth_ok, _ = verify_auth_token()
-        if auth_ok:
-            is_authorized = True
-
-    if not is_authorized:
-        return jsonify({"error": "Unauthorized"}), 401
 
     if not class_name or seats_count is None:
         return jsonify({"error": "Missing class name or seats count"}), 400
@@ -409,33 +908,31 @@ def update_seats():
         else:
             status = "Admissions Open"
 
-    seats[class_name] = { "availableSeats": seats_count, "status": status }
+    seats[class_name] = {"availableSeats": seats_count, "status": status}
     save_seats(seats)
 
     return jsonify({
         "success": True,
         "message": f"Updated {class_name} to {seats_count} seats.",
-        "seats": seats
+        "seats": seats,
     })
+
 
 @app.route("/api/admin/admissions", methods=["GET"])
 def get_admissions():
     is_authorized, _ = verify_auth_token()
     if not is_authorized:
-        password = request.args.get("adminPassword")
-        if password != ADMIN_PASSWORD:
-            return jsonify({"error": "Unauthorized"}), 401
+        return jsonify({"error": "Unauthorized"}), 401
 
     admissions = load_admissions()
     return jsonify(admissions)
+
 
 @app.route("/api/admin/update-admission-status", methods=["POST"])
 def update_admission_status_route():
     is_authorized, _ = verify_auth_token()
     if not is_authorized:
-        password = request.headers.get("X-Admin-Password") or (request.json or {}).get("adminPassword")
-        if password != ADMIN_PASSWORD:
-            return jsonify({"error": "Unauthorized"}), 401
+        return jsonify({"error": "Unauthorized"}), 401
 
     data = request.json or {}
     admission_id = data.get("id")
@@ -444,49 +941,19 @@ def update_admission_status_route():
     if not admission_id or not new_status:
         return jsonify({"error": "Missing id or status"}), 400
 
-    admissions = load_admissions()
-    updated = False
-    for adm in admissions:
-        if adm["id"] == admission_id:
-            old_status = adm.get("status", "Pending Review")
-            if old_status != new_status:
-                if adm.get("stream") == "IIT_FOUNDATION":
-                    grade = adm.get("grade")
-                    if new_status == "Approved" and old_status != "Approved":
-                        settings = load_settings()
-                        iit_map = settings.setdefault("iit_seats", {})
-                        class_iit = iit_map.setdefault(grade, { "total": 10, "allocated": 0 })
-                        total = class_iit.get("total", 10)
-                        allocated = class_iit.get("allocated", 0)
-                        if allocated >= total:
-                            return jsonify({"error": f"Cannot approve: IIT Foundation track seats are full for {grade}"}), 400
-                        class_iit["allocated"] = allocated + 1
-                        save_settings(settings)
-                    elif old_status == "Approved" and new_status != "Approved":
-                        settings = load_settings()
-                        iit_map = settings.setdefault("iit_seats", {})
-                        class_iit = iit_map.setdefault(grade, { "total": 10, "allocated": 0 })
-                        allocated = class_iit.get("allocated", 0)
-                        class_iit["allocated"] = max(0, allocated - 1)
-                        save_settings(settings)
-            
-            adm["status"] = new_status
-            updated = True
-            break
-
-    if updated:
-        save_admissions(admissions)
+    result, err = update_admission_status_record(admission_id, new_status)
+    if err:
+        return jsonify({"error": err}), 400
+    if result:
         return jsonify({"success": True, "message": f"Updated admission {admission_id} to {new_status}."})
-    else:
-        return jsonify({"error": "Admission record not found"}), 404
+    return jsonify({"error": "Admission record not found"}), 404
+
 
 @app.route("/api/admin/delete-admission", methods=["POST"])
 def delete_admission_route():
     is_authorized, _ = verify_auth_token()
     if not is_authorized:
-        password = request.headers.get("X-Admin-Password") or (request.json or {}).get("adminPassword")
-        if password != ADMIN_PASSWORD:
-            return jsonify({"error": "Unauthorized"}), 401
+        return jsonify({"error": "Unauthorized"}), 401
 
     data = request.json or {}
     admission_id = data.get("id")
@@ -494,104 +961,58 @@ def delete_admission_route():
     if not admission_id:
         return jsonify({"error": "Missing id"}), 400
 
-    admissions = load_admissions()
-    initial_length = len(admissions)
-    target_adm = next((adm for adm in admissions if adm["id"] == admission_id), None)
-
-    if target_adm:
-        if target_adm.get("stream") == "IIT_FOUNDATION" and target_adm.get("status") == "Approved":
-            grade = target_adm.get("grade")
-            settings = load_settings()
-            iit_map = settings.setdefault("iit_seats", {})
-            class_iit = iit_map.setdefault(grade, { "total": 10, "allocated": 0 })
-            allocated = class_iit.get("allocated", 0)
-            class_iit["allocated"] = max(0, allocated - 1)
-            save_settings(settings)
-
-        admissions = [adm for adm in admissions if adm["id"] != admission_id]
-        save_admissions(admissions)
+    if delete_admission_record(admission_id):
         return jsonify({"success": True, "message": f"Deleted admission {admission_id}."})
-    else:
-        return jsonify({"error": "Admission record not found"}), 404
+    return jsonify({"error": "Admission record not found"}), 404
 
-def verify_auth_token():
-    auth_header = request.headers.get("Authorization")
-    if not auth_header or not auth_header.startswith("Bearer "):
-        return False, "Missing or invalid Authorization header"
-    
-    token = auth_header.split("Bearer ")[1]
-    
-    # Sandbox testing fallback
-    if token == "mock-admin-token":
-        return True, "mock-admin-user"
-        
-    try:
-        decoded_token = auth.verify_id_token(token)
-        return True, decoded_token
-    except Exception as e:
-        return False, f"Token verification failed: {str(e)}"
 
 @app.route("/api/admin/chat-config", methods=["GET", "POST"])
 def chat_config():
     is_authorized, result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": f"Unauthorized: {result}"}), 401
-        
+
     if request.method == "GET":
-        website_data_path = os.path.join(BASE_DIR, "website_data.json")
-        website_data_content = ""
-        if os.path.exists(website_data_path):
-            with open(website_data_path, "r", encoding="utf-8") as f:
-                website_data_content = f.read()
-                
+        website_data_content = load_website_data()
         settings = load_settings()
         return jsonify({
             "website_data": website_data_content,
-            "api_key": settings.get("GEMINI_API_KEY", "")
+            "api_key": settings.get("GEMINI_API_KEY", ""),
         })
-        
+
     elif request.method == "POST":
         data = request.json or {}
         new_website_data = data.get("website_data")
         new_api_key = data.get("api_key")
-        
+
         if new_website_data is not None:
-            website_data_path = os.path.join(BASE_DIR, "website_data.json")
-            with open(website_data_path, "w", encoding="utf-8") as f:
-                f.write(new_website_data)
-                
+            save_website_data(new_website_data)
+
         if new_api_key is not None:
             settings = load_settings()
             settings["GEMINI_API_KEY"] = new_api_key
             save_settings(settings)
-            
+
         return jsonify({"success": True, "message": "Chatbot configuration updated successfully."})
+
 
 @app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.json or {}
     message = data.get("message", "")
-    
+
     if not message:
         return jsonify({"error": "Message is required"}), 400
 
     settings = load_settings()
     api_key = settings.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    
-    if not api_key or not genai:
+
+    if not api_key or not genai or not genai_types:
         return jsonify({"error": "Gemini API integration is currently offline due to configuration"}), 503
 
     try:
-        # Load website_data.json content dynamically
-        website_data_path = os.path.join(BASE_DIR, "website_data.json")
-        website_context = ""
-        if os.path.exists(website_data_path):
-            with open(website_data_path, "r", encoding="utf-8") as f:
-                website_context = f.read()
+        website_context = load_website_data()
 
-        genai.configure(api_key=api_key)
-        
-        # Define strict system instruction with website data
         system_instruction = (
             "You are the official AI guide for Vijaya Bharathi High School. Your only source of truth is the provided website data.\n"
             "- If the user's question can be answered using the website data, provide a clear and polite answer.\n"
@@ -601,69 +1022,75 @@ def chat():
             f"{website_context}"
         )
 
-        model = genai.GenerativeModel(
-            model_name="gemini-2.5-flash",
-            system_instruction=system_instruction
-        )
-        
-        response = model.generate_content(
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
             contents=message,
-            generation_config={"max_output_tokens": 300}
+            config=genai_types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                max_output_tokens=300,
+            ),
         )
-        return jsonify({"response": response.text})
+        return jsonify({"response": response.text or ""})
     except Exception as e:
         print(f"Gemini API Error: {e}")
         return jsonify({"error": "Failed to communicate with Gemini API"}), 502
 
+
 @app.route("/api/admin/download-admissions", methods=["GET"])
 def download_admissions():
-    password = request.args.get("adminPassword") or request.headers.get("X-Admin-Password")
-    if password != ADMIN_PASSWORD:
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
         return jsonify({"error": "Unauthorized"}), 401
 
-    if not os.path.exists(DOCX_FILE):
+    if not docx:
+        return jsonify({"error": "python-docx is not installed on the server."}), 503
+
+    admissions = load_admissions()
+    if not admissions:
         return jsonify({"error": "No admissions registered yet. Please submit an admission form first."}), 404
 
-    return send_file(DOCX_FILE, as_attachment=True, download_name="Admissions_2026.docx")
+    doc = docx.Document()
+    doc.add_heading("Vijaya Bharathi School - Admissions 2026", 0)
 
-CONTACT_MESSAGES_FILE = os.path.join(BASE_DIR, "contact_messages.json")
+    table = doc.add_table(rows=1, cols=7)
+    hdr_cells = table.rows[0].cells
+    headers = [
+        "Date/Time",
+        "Student Name",
+        "Parent Name",
+        "Phone Number",
+        "Class Applied",
+        "Email",
+        "Address",
+    ]
+    for idx, title in enumerate(headers):
+        hdr_cells[idx].text = title
+        for paragraph in hdr_cells[idx].paragraphs:
+            for run in paragraph.runs:
+                run.font.bold = True
 
-def load_contact_messages():
-    with file_lock:
-        if not os.path.exists(CONTACT_MESSAGES_FILE):
-            initial_messages = [
-                {
-                    "id": "msg_001",
-                    "name": "Kiran Kumar",
-                    "email": "kiran@gmail.com",
-                    "phone": "+91 9988776655",
-                    "subject": "Admission Fees Inquiry",
-                    "message": "Could you please share the fee structure for Class 5 admission for the academic year 2026?",
-                    "timestamp": "2026-05-30T10:00:00Z"
-                },
-                {
-                    "id": "msg_002",
-                    "name": "Saritha Reddy",
-                    "email": "saritha@outlook.com",
-                    "phone": "+91 9876543210",
-                    "subject": "School Transport Route",
-                    "message": "Does the school bus route cover the Kadiri Road area? Please let me know.",
-                    "timestamp": "2026-05-29T15:30:00Z"
-                }
-            ]
-            with open(CONTACT_MESSAGES_FILE, "w") as f:
-                json.dump(initial_messages, f, indent=2)
-            return initial_messages
-        try:
-            with open(CONTACT_MESSAGES_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return []
+    for adm in admissions:
+        row_cells = table.add_row().cells
+        row_cells[0].text = str(adm.get("submissionDate", ""))
+        row_cells[1].text = str(adm.get("studentName", ""))
+        row_cells[2].text = str(adm.get("guardianName") or adm.get("parentName") or "")
+        row_cells[3].text = str(adm.get("phone") or adm.get("parentPhone") or "")
+        row_cells[4].text = str(adm.get("grade") or adm.get("className") or "")
+        row_cells[5].text = str(adm.get("email", ""))
+        row_cells[6].text = str(adm.get("address", ""))
 
-def save_contact_messages(messages):
-    with file_lock:
-        with open(CONTACT_MESSAGES_FILE, "w") as f:
-            json.dump(messages, f, indent=2)
+    doc_buffer = io.BytesIO()
+    doc.save(doc_buffer)
+    doc_buffer.seek(0)
+
+    return send_file(
+        doc_buffer,
+        as_attachment=True,
+        download_name="Admissions_2026.docx",
+        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+
 
 @app.route("/api/contact", methods=["POST"])
 def submit_contact():
@@ -677,20 +1104,20 @@ def submit_contact():
     if not name or not phone or not message:
         return jsonify({"error": "Missing required fields"}), 400
 
-    messages = load_contact_messages()
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
     new_message = {
-        "id": f"msg_{int(datetime.datetime.now().timestamp() * 1000)}",
+        "id": f"msg_{int(now_utc.timestamp() * 1000)}",
         "name": name,
         "email": email,
         "phone": phone,
         "subject": subject,
         "message": message,
-        "timestamp": datetime.datetime.utcnow().isoformat() + "Z"
+        "timestamp": now_utc.isoformat().replace("+00:00", "Z"),
     }
-    messages.append(new_message)
-    save_contact_messages(messages)
+    add_contact_message_record(new_message)
 
     return jsonify({"success": True, "message": "Message sent successfully."})
+
 
 @app.route("/api/admin/messages", methods=["GET"])
 def get_contact_messages():
@@ -698,31 +1125,26 @@ def get_contact_messages():
     if not is_authorized:
         return jsonify({"error": f"Unauthorized: {result}"}), 401
     messages = load_contact_messages()
-    # Sort messages desc by timestamp
     messages.sort(key=lambda x: x.get("timestamp", ""), reverse=True)
     return jsonify(messages)
+
 
 @app.route("/api/admin/delete-message", methods=["POST"])
 def delete_contact_message_route():
     is_authorized, result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": f"Unauthorized: {result}"}), 401
-    
+
     data = request.json or {}
     message_id = data.get("id")
 
     if not message_id:
         return jsonify({"error": "Missing message id"}), 400
 
-    messages = load_contact_messages()
-    initial_len = len(messages)
-    messages = [m for m in messages if m["id"] != message_id]
-
-    if len(messages) < initial_len:
-        save_contact_messages(messages)
+    if delete_contact_message_record(message_id):
         return jsonify({"success": True, "message": f"Deleted message {message_id}."})
-    else:
-        return jsonify({"error": "Message not found"}), 404
+    return jsonify({"error": "Message not found"}), 404
+
 
 @app.route("/api/settings", methods=["GET"])
 def public_settings():
@@ -731,48 +1153,38 @@ def public_settings():
         "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True)
     })
 
+
 @app.route("/api/admin/settings", methods=["GET", "POST"])
 def admin_settings():
     is_authorized, result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": f"Unauthorized: {result}"}), 401
-        
+
     if request.method == "GET":
         settings = load_settings()
         return jsonify({
             "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True)
         })
-        
+
     elif request.method == "POST":
         data = request.json or {}
         approve_public_gallery_posts = data.get("approvePublicGalleryPosts", True)
-        
+
         settings = load_settings()
         settings["approvePublicGalleryPosts"] = approve_public_gallery_posts
         save_settings(settings)
-        
+
         return jsonify({"success": True, "message": "App settings updated successfully."})
+
 
 @app.route("/api/settings/iit-seats", methods=["GET", "PUT"])
 def iit_seats_settings():
     if request.method == "GET":
         settings = load_settings()
-        return jsonify(settings.get("iit_seats", {
-            "Class 6": { "total": 10, "allocated": 0 },
-            "Class 7": { "total": 10, "allocated": 0 },
-            "Class 8": { "total": 10, "allocated": 0 },
-            "Class 9": { "total": 10, "allocated": 0 }
-        }))
-    elif request.method == "PUT":
-        is_authorized = False
-        password = request.headers.get("X-Admin-Password") or (request.json or {}).get("adminPassword")
-        if password == ADMIN_PASSWORD:
-            is_authorized = True
-        else:
-            auth_ok, _ = verify_auth_token()
-            if auth_ok:
-                is_authorized = True
+        return jsonify(settings.get("iit_seats", DEFAULT_IIT_SEATS))
 
+    elif request.method == "PUT":
+        is_authorized, _ = verify_auth_token()
         if not is_authorized:
             return jsonify({"error": "Unauthorized"}), 401
 
@@ -781,33 +1193,36 @@ def iit_seats_settings():
         if not class_name:
             return jsonify({"error": "Missing className"}), 400
 
-        settings = load_settings()
-        iit_map = settings.setdefault("iit_seats", {})
-        class_iit = iit_map.setdefault(class_name, { "total": 10, "allocated": 0 })
+        with file_lock:
+            settings = load_settings()
+            iit_map = settings.setdefault("iit_seats", {})
+            class_iit = iit_map.setdefault(class_name, {"total": 10, "allocated": 0})
 
-        if "total" in data:
-            try:
-                class_iit["total"] = int(data["total"])
-            except ValueError:
-                return jsonify({"error": "Invalid total value"}), 400
+            if "total" in data:
+                try:
+                    class_iit["total"] = int(data["total"])
+                except (ValueError, TypeError):
+                    return jsonify({"error": "Invalid total value"}), 400
 
-        if "allocated" in data:
-            try:
-                class_iit["allocated"] = int(data["allocated"])
-            except ValueError:
-                return jsonify({"error": "Invalid allocated value"}), 400
+            if "allocated" in data:
+                try:
+                    class_iit["allocated"] = int(data["allocated"])
+                except (ValueError, TypeError):
+                    return jsonify({"error": "Invalid allocated value"}), 400
 
-        save_settings(settings)
-        return jsonify({
-            "success": True,
-            "className": class_name,
-            "total": class_iit["total"],
-            "allocated": class_iit["allocated"]
-        })
+            save_settings(settings)
+            return jsonify({
+                "success": True,
+                "className": class_name,
+                "total": class_iit["total"],
+                "allocated": class_iit["allocated"],
+            })
+
 
 @app.route("/api/submit-memory", methods=["POST"])
 def submit_memory_legacy():
     return post_memory()
+
 
 @app.route("/api/memories", methods=["POST"])
 def post_memory():
@@ -815,136 +1230,87 @@ def post_memory():
         data = request.json or {}
         name = data.get("name") or data.get("fullName")
         text = data.get("text") or data.get("memoryProse")
-        
+
         if not name or not text:
             return jsonify({"error": "Name/fullName and text/memoryProse are required"}), 400
-            
-        memories_path = os.path.join(BASE_DIR, "gallery_memories.json")
-        memories = []
-        with file_lock:
-            if os.path.exists(memories_path):
-                try:
-                    with open(memories_path, "r", encoding="utf-8") as f:
-                        memories = json.load(f)
-                except Exception:
-                    memories = []
-            
-            new_memory = {
-                "id": data.get("id") or f"mem_{int(datetime.datetime.now().timestamp() * 1000)}",
-                "name": name,
-                "fullName": name,
-                "relationship": data.get("relationship") or data.get("relationshipOrBatch") or "",
-                "relationshipOrBatch": data.get("relationshipOrBatch") or data.get("relationship") or "",
-                "text": text,
-                "memoryProse": text,
-                "image": data.get("image") or data.get("photoUrl") or "",
-                "photoUrl": data.get("photoUrl") or data.get("image") or "",
-                "status": data.get("status") or "pending",
-                "submissionDate": datetime.datetime.now().isoformat()
-            }
-            memories.append(new_memory)
-            
-            with open(memories_path, "w", encoding="utf-8") as f:
-                json.dump(memories, f, indent=2)
-                
+
+        now_local = datetime.datetime.now()
+        new_memory = {
+            "id": data.get("id") or f"mem_{int(now_local.timestamp() * 1000)}",
+            "name": name,
+            "fullName": name,
+            "relationship": data.get("relationship") or data.get("relationshipOrBatch") or "",
+            "relationshipOrBatch": data.get("relationshipOrBatch") or data.get("relationship") or "",
+            "text": text,
+            "memoryProse": text,
+            "image": data.get("image") or data.get("photoUrl") or "",
+            "photoUrl": data.get("photoUrl") or data.get("image") or "",
+            "status": data.get("status") or "pending",
+            "submissionDate": now_local.isoformat(),
+        }
+        add_gallery_memory_record(new_memory)
+
         return jsonify({"success": True, "message": "Memory submitted successfully.", "memory": new_memory})
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/api/memories/pending", methods=["GET"])
 def get_pending_memories():
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": f"Unauthorized: {result}"}), 401
+
     try:
-        memories_path = os.path.join(BASE_DIR, "gallery_memories.json")
-        memories = []
-        if os.path.exists(memories_path):
-            try:
-                with open(memories_path, "r", encoding="utf-8") as f:
-                    memories = json.load(f)
-            except Exception:
-                memories = []
-        
+        memories = load_gallery_memories()
         pending = [m for m in memories if m.get("status", "").lower() == "pending"]
         return jsonify(pending)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/api/memories/approved", methods=["GET"])
 def get_approved_memories():
     try:
-        memories_path = os.path.join(BASE_DIR, "gallery_memories.json")
-        memories = []
-        if os.path.exists(memories_path):
-            try:
-                with open(memories_path, "r", encoding="utf-8") as f:
-                    memories = json.load(f)
-            except Exception:
-                memories = []
-        
+        memories = load_gallery_memories()
         approved = [m for m in memories if m.get("status", "").lower() == "approved"]
         return jsonify(approved)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/api/memories/<string:memory_id>", methods=["PUT"])
 def update_memory_status(memory_id):
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": f"Unauthorized: {result}"}), 401
+
     try:
         data = request.json or {}
         new_status = data.get("status")
         if not new_status:
             return jsonify({"error": "Status is required"}), 400
-            
-        memories_path = os.path.join(BASE_DIR, "gallery_memories.json")
-        memories = []
-        updated = False
-        with file_lock:
-            if os.path.exists(memories_path):
-                try:
-                    with open(memories_path, "r", encoding="utf-8") as f:
-                        memories = json.load(f)
-                except Exception:
-                    memories = []
-                    
-            for m in memories:
-                if m.get("id") == memory_id:
-                    m["status"] = new_status
-                    updated = True
-                    break
-                    
-            if updated:
-                with open(memories_path, "w", encoding="utf-8") as f:
-                    json.dump(memories, f, indent=2)
-                return jsonify({"success": True, "message": f"Memory {memory_id} updated to {new_status}."})
-            else:
-                return jsonify({"error": "Memory not found"}), 404
+
+        if update_gallery_memory_status_record(memory_id, new_status):
+            return jsonify({"success": True, "message": f"Memory {memory_id} updated to {new_status}."})
+        return jsonify({"error": "Memory not found"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/api/memories/<string:memory_id>", methods=["DELETE"])
 def delete_memory(memory_id):
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": f"Unauthorized: {result}"}), 401
+
     try:
-        memories_path = os.path.join(BASE_DIR, "gallery_memories.json")
-        memories = []
-        deleted = False
-        with file_lock:
-            if os.path.exists(memories_path):
-                try:
-                    with open(memories_path, "r", encoding="utf-8") as f:
-                        memories = json.load(f)
-                except Exception:
-                    memories = []
-                    
-            new_memories = [m for m in memories if m.get("id") != memory_id]
-            if len(new_memories) < len(memories):
-                deleted = True
-                with open(memories_path, "w", encoding="utf-8") as f:
-                    json.dump(new_memories, f, indent=2)
-                    
-            if deleted:
-                return jsonify({"success": True, "message": f"Memory {memory_id} deleted."})
-            else:
-                return jsonify({"error": "Memory not found"}), 404
+        if delete_gallery_memory_record(memory_id):
+            return jsonify({"success": True, "message": f"Memory {memory_id} deleted."})
+        return jsonify({"error": "Memory not found"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
 
 @app.route("/download-apk", methods=["GET"])
 def download_apk():
@@ -953,9 +1319,8 @@ def download_apk():
         return send_file(apk_path, as_attachment=True, download_name="Vijaya_Bharathi_Admin.apk")
     return jsonify({"error": "APK file not found"}), 404
 
+
 if __name__ == "__main__":
-    # Ensure seats are loaded/initialized
     load_seats()
-    
     port = int(os.environ.get("PORT", 8000))
     app.run(host="0.0.0.0", port=port, debug=True)

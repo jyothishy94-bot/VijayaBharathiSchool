@@ -1,3 +1,4 @@
+node-portable/
 node_modules/
 .env
 dist/

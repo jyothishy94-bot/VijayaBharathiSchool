@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Sparkles, Key, FileJson, Save, RefreshCw, CheckCircle, AlertTriangle, Cloud, CloudOff, Eye, EyeOff } from "lucide-react";
-import { isFirebaseConfigured, getBackendUrl } from "@/lib/firebase";
+import { isFirebaseConfigured, getBackendUrl, getAdminAuthHeaders } from "@/lib/firebase";
 
 export function ChatSettings() {
   const [apiKey, setApiKey] = useState("");
@@ -14,17 +14,15 @@ export function ChatSettings() {
   }>({ type: null, text: "" });
 
   const backendUrl = getBackendUrl("/api/admin/chat-config");
-  const authHeaderValue = "Bearer mock-admin-token";
 
   // Fetch initial config on load
   useEffect(() => {
     const fetchConfig = async () => {
       try {
+        const authHeaders = await getAdminAuthHeaders();
         const response = await fetch(backendUrl, {
           method: "GET",
-          headers: {
-            "Authorization": authHeaderValue
-          }
+          headers: authHeaders
         });
 
         if (!response.ok) {
@@ -54,11 +52,12 @@ export function ChatSettings() {
     setStatusMessage({ type: null, text: "" });
 
     try {
+      const authHeaders = await getAdminAuthHeaders();
       const response = await fetch(backendUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": authHeaderValue
+          ...authHeaders
         },
         body: JSON.stringify({
           api_key: apiKey,
