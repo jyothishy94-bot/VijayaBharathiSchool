@@ -1,0 +1,31 @@
+[
+  {
+    "id": "not_001",
+    "title": "Annual Board Exam Timetable 2026",
+    "date": "2026-05-29",
+    "category": "Exam",
+    "content": "Timetable for Class 10 board examinations is available. Exams start June 8th.",
+    "urgent": true
+  },
+  {
+    "id": "not_002",
+    "title": "Summer Vacation Announcement",
+    "date": "2026-05-24",
+    "category": "Holiday",
+    "content": "School will close for summer holidays starting June 12, 2026. Reopening on July 15, 2026."
+  },
+  {
+    "id": "not_003",
+    "title": "Uniform Distribution Guidelines",
+    "date": "2026-05-18",
+    "category": "Circular",
+    "content": "New academic uniforms are ready for pickup at the school store. House T-shirts will be issued next week."
+  },
+  {
+    "id": "not_004",
+    "title": "Parent-Teacher Association Meet",
+    "date": "2026-05-10",
+    "category": "Event",
+    "content": "Term-end PTA meeting scheduled for June 2nd, 09:30 AM in the primary school assembly hall."
+  }
+]

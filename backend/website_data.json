@@ -1,0 +1,65 @@
+{
+  "schoolName": "Vijaya Bharathi High School",
+  "location": "Madanapalle, Andhra Pradesh, India",
+  "contact": {
+    "phone": "+91 8571 223047",
+    "email": "info@vijayabharathischool.edu",
+    "address": "society colony, Madanapalle, Chittoor District, Andhra Pradesh - 517325"
+  },
+  "schoolTimings": {
+    "kindergarten": {
+      "level": "Nursery, LKG, UKG",
+      "mondayToFriday": "08:30 AM - 12:30 PM",
+      "saturday": "08:30 AM - 11:30 AM"
+    },
+    "primaryAndHighSchool": {
+      "level": "Class 1 to Class 10",
+      "mondayToFriday": "08:30 AM - 03:45 PM",
+      "saturday": "08:30 AM - 12:30 PM"
+    },
+    "assemblyTime": "08:25 AM (Punctuality is mandatory. Gates close at 08:30 AM)"
+  },
+  "academicTerms": {
+    "academicYear": "2026 - 2027",
+    "term1": {
+      "duration": "June 12, 2026 - September 28, 2026",
+      "exams": "Quarterly Examinations in mid-September"
+    },
+    "term2": {
+      "duration": "October 12, 2026 - January 15, 2027",
+      "exams": "Half-Yearly Examinations in mid-December"
+    },
+    "term3": {
+      "duration": "January 25, 2027 - April 16, 2027",
+      "exams": "Annual Examinations in April"
+    }
+  },
+  "guidelinesAndCodeOfConduct": {
+    "attendance": "Minimum of 85% attendance is required to qualify for promotional examinations.",
+    "uniform": {
+      "regular": "Standard blue and white school uniform with black shoes. Worn on Mondays, Tuesdays, Thursdays, and Fridays.",
+      "sports": "House-colored T-shirts with white trousers and sports shoes. Worn on Wednesdays and Saturdays."
+    },
+    "discipline": "Punctuality, neatness, and polite behavior are expected from every student. Bringing electronic gadgets/mobile phones to the school campus is strictly prohibited."
+  },
+  "facilities": [
+    "Smart digital classrooms with interactive boards",
+    "Fully equipped Science Lab (Physics, Chemistry, and Biology)",
+    "Modern Computer Science Lab with high-speed internet",
+    "School Library with over 5,000 reference books, journals, and fiction",
+    "Spacious outdoor playground with facilities for Volleyball, Kho-Kho, and Badminton",
+    "Dedicated Indoor Games hall for Table Tennis, Chess, and Carrom"
+  ],
+  "academicsAndCurriculum": {
+    "syllabus": "Comprehensive State Board syllabus integrated with active-learning methodologies.",
+    "extraCurricular": [
+      "Weekly Yoga and Meditation sessions for mental wellness",
+      "Martial Arts (Karate) coaching for physical fitness and self-defense",
+      "Performing arts programs (Classical Dance, Vocal Music, Drama)",
+      "Art & Craft workshops and exhibitions"
+    ]
+  },
+  "transportFacility": {
+    "details": "Safe and reliable school bus and van facility covering all major residential layouts in Madanapalle town and adjacent suburban areas. Route schedules are available at the school admin desk."
+  }
+}

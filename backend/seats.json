@@ -1,0 +1,50 @@
+{
+  "LKG": {
+    "availableSeats": 40,
+    "status": "Admissions Open"
+  },
+  "UKG": {
+    "availableSeats": 30,
+    "status": "Admissions Open"
+  },
+  "Class 1": {
+    "availableSeats": 29,
+    "status": "Admissions Open"
+  },
+  "Class 2": {
+    "availableSeats": 29,
+    "status": "Admissions Open"
+  },
+  "Class 3": {
+    "availableSeats": 30,
+    "status": "Admissions Open"
+  },
+  "Class 4": {
+    "availableSeats": 30,
+    "status": "Admissions Open"
+  },
+  "Class 5": {
+    "availableSeats": 30,
+    "status": "Admissions Open"
+  },
+  "Class 6": {
+    "availableSeats": 26,
+    "status": "Admissions Open"
+  },
+  "Class 7": {
+    "availableSeats": 34,
+    "status": "Admissions Open"
+  },
+  "Class 8": {
+    "availableSeats": 11,
+    "status": "Admissions Open"
+  },
+  "Class 9": {
+    "availableSeats": 33,
+    "status": "Admissions Open"
+  },
+  "Class 10": {
+    "availableSeats": 15,
+    "status": "Admissions Open"
+  }
+}

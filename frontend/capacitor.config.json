@@ -1,0 +1,12 @@
+{
+  "appId": "com.vijayabharathi.admin",
+  "appName": "Vijaya Bharathi Admin",
+  "webDir": "dist/public",
+  "server": {
+    "url": "http://192.168.1.116:5500",
+    "cleartext": true
+  },
+  "android": {
+    "path": "../mobile_app"
+  }
+}

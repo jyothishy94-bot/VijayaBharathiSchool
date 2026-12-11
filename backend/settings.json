@@ -1,0 +1,24 @@
+{
+  "GEMINI_API_KEY": "AIzaSyCP_rxnlgNS6WhviEXQtUEerACoJfWhq7M",
+  "approvePublicGalleryPosts": true,
+  "total_iit_seats": 10,
+  "allocated_iit_seats": 0,
+  "iit_seats": {
+    "Class 6": {
+      "total": 10,
+      "allocated": 0
+    },
+    "Class 7": {
+      "total": 10,
+      "allocated": 0
+    },
+    "Class 8": {
+      "total": 10,
+      "allocated": 0
+    },
+    "Class 9": {
+      "total": 10,
+      "allocated": 0
+    }
+  }
+}

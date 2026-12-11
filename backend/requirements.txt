@@ -1,0 +1,6 @@
+flask
+flask-cors
+python-docx
+gunicorn
+google-generativeai
+firebase-admin
