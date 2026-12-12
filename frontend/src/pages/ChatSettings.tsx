@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Sparkles, Key, FileJson, Save, RefreshCw, CheckCircle, AlertTriangle, Cloud, CloudOff, Eye, EyeOff } from "lucide-react";
-import { isFirebaseConfigured, getBackendUrl, getAdminAuthHeaders } from "@/lib/firebase";
+import { isFirebaseConfigured, getBackendUrl, getAdminAuthHeaders, notifyAdminUnauthorized, ADMIN_UNLOCKED_EVENT } from "@/lib/firebase";
 
 export function ChatSettings() {
   const [apiKey, setApiKey] = useState("");
@@ -26,12 +26,16 @@ export function ChatSettings() {
         });
 
         if (!response.ok) {
+          if (response.status === 401) {
+            notifyAdminUnauthorized();
+          }
           throw new Error(`Server returned status: ${response.status}`);
         }
 
         const data = await response.json();
         setApiKey(data.api_key || "");
         setWebsiteData(data.website_data || "");
+        setStatusMessage({ type: null, text: "" });
       } catch (err: any) {
         console.error("Failed to load chat config:", err);
         setStatusMessage({
@@ -44,6 +48,8 @@ export function ChatSettings() {
     };
 
     fetchConfig();
+    window.addEventListener(ADMIN_UNLOCKED_EVENT, fetchConfig);
+    return () => window.removeEventListener(ADMIN_UNLOCKED_EVENT, fetchConfig);
   }, []);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -66,6 +72,9 @@ export function ChatSettings() {
       });
 
       if (!response.ok) {
+        if (response.status === 401) {
+          notifyAdminUnauthorized();
+        }
         throw new Error(`Server returned status: ${response.status}`);
       }
 

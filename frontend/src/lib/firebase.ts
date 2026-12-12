@@ -237,6 +237,90 @@ export function getBackendUrl(path: string): string {
   return envBaseUrl ? `${envBaseUrl}${normalizedPath}` : normalizedPath;
 }
 
+export const ADMIN_PASSWORD_STORAGE_KEY = "vbhs_admin_password";
+export const ADMIN_UNAUTHORIZED_EVENT = "vbhs_admin_unauthorized";
+export const ADMIN_UNLOCKED_EVENT = "vbhs_admin_unlocked";
+
+class AdminUnauthorizedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AdminUnauthorizedError";
+  }
+}
+
+export function notifyAdminUnauthorized(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT));
+  }
+}
+
+export function getStoredAdminPassword(): string {
+  if (typeof window === "undefined") return "";
+  return (
+    (typeof localStorage !== "undefined" && localStorage.getItem(ADMIN_PASSWORD_STORAGE_KEY)) ||
+    (typeof sessionStorage !== "undefined" && sessionStorage.getItem(ADMIN_PASSWORD_STORAGE_KEY)) ||
+    ""
+  ).trim();
+}
+
+export function saveAdminPassword(password: string): void {
+  const trimmed = password.trim();
+  if (typeof window === "undefined") return;
+  if (typeof localStorage !== "undefined") {
+    if (trimmed) {
+      localStorage.setItem(ADMIN_PASSWORD_STORAGE_KEY, trimmed);
+    } else {
+      localStorage.removeItem(ADMIN_PASSWORD_STORAGE_KEY);
+    }
+  }
+  if (typeof sessionStorage !== "undefined") {
+    if (trimmed) {
+      sessionStorage.setItem(ADMIN_PASSWORD_STORAGE_KEY, trimmed);
+    } else {
+      sessionStorage.removeItem(ADMIN_PASSWORD_STORAGE_KEY);
+    }
+  }
+}
+
+export function clearAdminPassword(): void {
+  saveAdminPassword("");
+}
+
+export async function verifyAdminPassword(password: string): Promise<boolean> {
+  const trimmed = password.trim();
+  if (!trimmed) return false;
+  const response = await fetch(getBackendUrl("/api/admin/verify"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Admin-Password": trimmed
+    }
+  });
+  if (response.status === 401) {
+    return false;
+  }
+  if (!response.ok) {
+    throw new Error((await response.text()) || `Verification failed (${response.status})`);
+  }
+  const data = await response.json();
+  if (data?.ok) {
+    saveAdminPassword(trimmed);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(ADMIN_UNLOCKED_EVENT));
+    }
+    return true;
+  }
+  return false;
+}
+
+export async function throwIfAdminUnauthorized(response: Response): Promise<void> {
+  if (response.status === 401) {
+    notifyAdminUnauthorized();
+    const errText = (await response.text()) || '{"error":"Unauthorized"}';
+    throw new AdminUnauthorizedError(errText);
+  }
+}
+
 /**
  * Build auth headers for admin API calls using a live Firebase ID token and/or stored admin password
  */
@@ -254,14 +338,9 @@ export async function getAdminAuthHeaders(): Promise<Record<string, string>> {
     }
   }
 
-  if (typeof window !== "undefined") {
-    const storedPassword =
-      (typeof sessionStorage !== "undefined" && sessionStorage.getItem("vbhs_admin_password")) ||
-      (typeof localStorage !== "undefined" && localStorage.getItem("vbhs_admin_password")) ||
-      "";
-    if (storedPassword) {
-      headers["X-Admin-Password"] = storedPassword;
-    }
+  const storedPassword = getStoredAdminPassword();
+  if (storedPassword) {
+    headers["X-Admin-Password"] = storedPassword;
   }
 
   return headers;
@@ -355,7 +434,9 @@ export async function updateAdmissionStatus(id: string, status: "Pending Review"
       if (response.ok) {
         return;
       }
+      await throwIfAdminUnauthorized(response);
     } catch (e) {
+      if (e instanceof AdminUnauthorizedError) throw e;
       console.warn("Backend status update failed, falling back to localStorage:", e);
     }
 
@@ -393,7 +474,9 @@ export async function deleteAdmissionApplication(id: string): Promise<void> {
       if (response.ok) {
         return;
       }
+      await throwIfAdminUnauthorized(response);
     } catch (e) {
+      if (e instanceof AdminUnauthorizedError) throw e;
       console.warn("Backend admission deletion failed, falling back to localStorage:", e);
     }
 
@@ -555,7 +638,9 @@ export async function deleteContactMessage(id: string): Promise<void> {
       if (response.ok) {
         return;
       }
+      await throwIfAdminUnauthorized(response);
     } catch (e) {
+      if (e instanceof AdminUnauthorizedError) throw e;
       console.warn("Backend message deletion failed, falling back to localStorage:", e);
     }
 
@@ -766,7 +851,9 @@ export async function updateClassSeats(
       if (response.ok) {
         return;
       }
+      await throwIfAdminUnauthorized(response);
     } catch (e) {
+      if (e instanceof AdminUnauthorizedError) throw e;
       console.warn("Backend update-seats failed, falling back to localStorage:", e);
     }
 
@@ -906,7 +993,9 @@ export async function updateAppSettings(settings: AppSettings): Promise<void> {
       if (response.ok) {
         return;
       }
+      await throwIfAdminUnauthorized(response);
     } catch (e) {
+      if (e instanceof AdminUnauthorizedError) throw e;
       console.warn("Backend settings update failed, falling back to localStorage:", e);
     }
 
@@ -1016,6 +1105,9 @@ export async function updateIITSeatsConfig(
     body: JSON.stringify(body)
   });
   if (!response.ok) {
+    if (response.status === 401) {
+      notifyAdminUnauthorized();
+    }
     throw new Error((await response.text()) || "Failed to update IIT seats");
   }
 }

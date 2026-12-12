@@ -1,10 +1,15 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Link, useLocation } from "wouter";
-import { Users, Armchair, Shield, Sparkles, Cloud, Wifi, MessageSquare, Mail, Settings } from "lucide-react";
+import { Users, Armchair, Shield, Sparkles, Cloud, Wifi, MessageSquare, Mail, Settings, KeyRound, Eye, EyeOff, X, RefreshCw } from "lucide-react";
 import { Capacitor } from "@capacitor/core";
 import { LocalNotifications } from "@capacitor/local-notifications";
 import { useToast } from "@/hooks/use-toast";
-import { subscribeToAdmissions, subscribeToContactMessages } from "@/lib/firebase";
+import {
+  subscribeToAdmissions,
+  subscribeToContactMessages,
+  verifyAdminPassword,
+  ADMIN_UNAUTHORIZED_EVENT
+} from "@/lib/firebase";
 
 interface AdminLayoutProps {
   children: React.ReactNode;
@@ -93,6 +98,49 @@ export function AdminLayout({ children }: AdminLayoutProps) {
   const messagesLoaded = useRef(false);
   const prevAdmissionsCount = useRef(0);
   const prevMessagesCount = useRef(0);
+
+  const [showUnlockModal, setShowUnlockModal] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState("");
+  const [showUnlockPassword, setShowUnlockPassword] = useState(false);
+  const [unlockError, setUnlockError] = useState("");
+  const [isVerifyingUnlock, setIsVerifyingUnlock] = useState(false);
+
+  useEffect(() => {
+    const handleUnauthorized = () => {
+      setUnlockError("");
+      setShowUnlockModal(true);
+    };
+    window.addEventListener(ADMIN_UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => window.removeEventListener(ADMIN_UNAUTHORIZED_EVENT, handleUnauthorized);
+  }, []);
+
+  const handleUnlockSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!unlockPassword.trim()) {
+      setUnlockError("Please enter the admin password.");
+      return;
+    }
+
+    setIsVerifyingUnlock(true);
+    setUnlockError("");
+    try {
+      const ok = await verifyAdminPassword(unlockPassword);
+      if (ok) {
+        setUnlockPassword("");
+        setShowUnlockModal(false);
+        toast({
+          title: "Admin Access Unlocked",
+          description: "Password verified and saved. Please click Apply again to sync your changes.",
+        });
+      } else {
+        setUnlockError("Incorrect admin password. Please try again.");
+      }
+    } catch (err: any) {
+      setUnlockError(err.message || "Failed to verify admin password.");
+    } finally {
+      setIsVerifyingUnlock(false);
+    }
+  };
 
   // Request notifications permissions on startup for native app
   useEffect(() => {
@@ -277,6 +325,73 @@ export function AdminLayout({ children }: AdminLayoutProps) {
           {children}
         </main>
       </div>
+
+      {/* Admin Unlock Modal triggered when an admin action returns 401 */}
+      {showUnlockModal && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4">
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-md flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800 bg-slate-950/30">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-amber-400" />
+                <h3 className="font-bold text-white text-base tracking-tight">Admin Access Required</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowUnlockModal(false)}
+                className="p-1.5 bg-slate-950/50 hover:bg-slate-950 rounded-full text-slate-400 hover:text-white transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUnlockSubmit} className="p-6 flex flex-col gap-4 text-left">
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Enter the Admin Access Password once to verify and authorize updates on the live server.
+              </p>
+
+              <div className="relative">
+                <input
+                  type={showUnlockPassword ? "text" : "password"}
+                  placeholder="Enter admin password..."
+                  value={unlockPassword}
+                  onChange={(e) => setUnlockPassword(e.target.value)}
+                  autoFocus
+                  className="w-full pl-3.5 pr-10 py-2.5 bg-slate-950 border border-slate-800 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-xl text-sm text-slate-100 outline-none transition-all"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowUnlockPassword(!showUnlockPassword)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 transition-colors"
+                >
+                  {showUnlockPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+
+              {unlockError && (
+                <p className="text-xs text-rose-400">{unlockError}</p>
+              )}
+
+              <div className="flex justify-end gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowUnlockModal(false)}
+                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl text-xs transition-colors"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isVerifyingUnlock}
+                  className="px-4 py-2 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all"
+                >
+                  {isVerifyingUnlock && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isVerifyingUnlock ? "Verifying..." : "Verify & Unlock"}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Navigation Bottom Bar for Mobile viewports */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 h-16 bg-slate-900/90 backdrop-blur-lg border-t border-slate-800 flex justify-around items-center z-50">

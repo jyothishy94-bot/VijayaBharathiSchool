@@ -67,7 +67,17 @@ except ValueError:
     sa_json = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
     if sa_json:
         try:
-            sa_info = json.loads(sa_json)
+            if (sa_json.startswith("'") and sa_json.endswith("'")) or (
+                sa_json.startswith('"') and sa_json.endswith('"')
+            ):
+                inner = sa_json[1:-1].strip()
+                if inner.startswith("{"):
+                    sa_json = inner
+            sa_info = json.loads(sa_json, strict=False)
+            if isinstance(sa_info, str):
+                sa_info = json.loads(sa_info, strict=False)
+            if isinstance(sa_info, dict) and isinstance(sa_info.get("private_key"), str):
+                sa_info["private_key"] = sa_info["private_key"].replace("\\n", "\n")
             cred = credentials.Certificate(sa_info)
             firebase_app = firebase_admin.initialize_app(cred)
             print("Firebase Admin SDK initialized from FIREBASE_SERVICE_ACCOUNT_JSON.")
@@ -99,7 +109,7 @@ file_lock = threading.RLock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DATA_DIR = os.path.join("/tmp", "vbhs_data")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 
 VALID_CLASSES = [
     "LKG", "UKG",
@@ -737,7 +747,8 @@ def verify_auth_token():
             return False, f"Token verification failed: {str(e)}"
 
     # Fallback: check server-configured ADMIN_PASSWORD via header/query/body
-    if ADMIN_PASSWORD:
+    admin_password = ADMIN_PASSWORD or os.environ.get("ADMIN_PASSWORD", "").strip()
+    if admin_password:
         body_password = None
         if request.is_json:
             body_password = (request.get_json(silent=True) or {}).get("adminPassword")
@@ -746,10 +757,31 @@ def verify_auth_token():
             or request.args.get("adminPassword")
             or body_password
         )
-        if provided_password and hmac.compare_digest(str(provided_password), ADMIN_PASSWORD):
+        if provided_password is not None and hmac.compare_digest(
+            str(provided_password).strip(), admin_password
+        ):
             return True, "admin-password-user"
 
     return False, "Missing or invalid authorization credentials"
+
+
+@app.route("/api/health", methods=["GET"])
+def health_check():
+    admin_password = ADMIN_PASSWORD or os.environ.get("ADMIN_PASSWORD", "").strip()
+    return jsonify({
+        "status": "ok",
+        "storage": "firestore" if firestore_db is not None else "tmp_fallback",
+        "admin_password_configured": bool(admin_password),
+        "firebase_initialized": firebase_app is not None,
+    })
+
+
+@app.route("/api/admin/verify", methods=["POST"])
+def verify_admin():
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+    return jsonify({"ok": True})
 
 
 # --- API Routes ---

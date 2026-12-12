@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { Search, Calendar, Phone, User, Mail, MapPin, X, FileText, ArrowUpDown, Cloud, CloudOff, ExternalLink, Check, RotateCcw, Trash2 } from "lucide-react";
-import { subscribeToAdmissions, updateAdmissionStatus, deleteAdmissionApplication, isFirebaseConfigured, StudentAdmission, getBackendUrl, getAdminAuthHeaders } from "@/lib/firebase";
+import { subscribeToAdmissions, updateAdmissionStatus, deleteAdmissionApplication, isFirebaseConfigured, StudentAdmission, getBackendUrl, getAdminAuthHeaders, notifyAdminUnauthorized } from "@/lib/firebase";
 
 const calculateDecimalAge = (birthDate: string): number | null => {
   if (!birthDate) return null;
@@ -98,6 +98,8 @@ export function Dashboard() {
       });
       if (response.ok) {
         setPendingMemories(prev => prev.filter(m => m.id !== id));
+      } else if (response.status === 401) {
+        notifyAdminUnauthorized();
       }
     } catch (e) {
       console.error("Failed to approve memory:", e);
@@ -118,6 +120,8 @@ export function Dashboard() {
       });
       if (response.ok) {
         setPendingMemories(prev => prev.filter(m => m.id !== id));
+      } else if (response.status === 401) {
+        notifyAdminUnauthorized();
       }
     } catch (e) {
       console.error("Failed to decline memory:", e);
@@ -138,6 +142,8 @@ export function Dashboard() {
       });
       if (response.ok) {
         setPendingMemories(prev => prev.filter(m => m.id !== id));
+      } else if (response.status === 401) {
+        notifyAdminUnauthorized();
       }
     } catch (e) {
       console.error("Failed to delete memory:", e);
