@@ -54,6 +54,9 @@ function AppRouter() {
           <Route path="/" component={Dashboard} />
           <Route path="/seats" component={SeatController} />
           <Route path="/messages" component={WebsiteMessages} />
+          <Route path="/notices">
+            <WebsiteMessages initialTab="notices" />
+          </Route>
           <Route path="/chat-settings" component={ChatSettings} />
           <Route path="/settings" component={AppSettings} />
           {/* Fallback to Dashboard for unknown routes on APK */}
@@ -136,6 +139,11 @@ function AppRouter() {
           <WebsiteMessages />
         </AdminLayout>
       </Route>
+      <Route path="/admin/notices">
+        <AdminLayout>
+          <WebsiteMessages initialTab="notices" />
+        </AdminLayout>
+      </Route>
       <Route path="/admin/chat-settings">
         <AdminLayout>
           <ChatSettings />
@@ -153,6 +161,9 @@ function AppRouter() {
       </Route>
       <Route path="/messages">
         <Redirect to="/admin/messages" />
+      </Route>
+      <Route path="/notices">
+        <Redirect to="/admin/notices" />
       </Route>
       <Route path="/chat-settings">
         <Redirect to="/admin/chat-settings" />

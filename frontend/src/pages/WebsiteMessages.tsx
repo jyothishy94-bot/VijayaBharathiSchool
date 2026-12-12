@@ -1,8 +1,14 @@
 import React, { useState, useEffect } from "react";
-import { Search, Calendar, Phone, User, Mail, Trash2, MessageSquare, X, Cloud, CloudOff, FileText, ArrowUpDown } from "lucide-react";
+import { Search, Calendar, Phone, User, Mail, Trash2, MessageSquare, X, Cloud, CloudOff, FileText, ArrowUpDown, Megaphone } from "lucide-react";
 import { subscribeToContactMessages, deleteContactMessage, isFirebaseConfigured, ContactMessage } from "@/lib/firebase";
+import { NoticesManager } from "@/components/NoticesManager";
 
-export function WebsiteMessages() {
+interface WebsiteMessagesProps {
+  initialTab?: "messages" | "notices";
+}
+
+export function WebsiteMessages({ initialTab = "messages" }: WebsiteMessagesProps) {
+  const [activeTab, setActiveTab] = useState<"messages" | "notices">(initialTab);
   const [messages, setMessages] = useState<ContactMessage[]>([]);
   const [selectedMessage, setSelectedMessage] = useState<ContactMessage | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -10,6 +16,10 @@ export function WebsiteMessages() {
   const [actionLoading, setActionLoading] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [deleteTargetName, setDeleteTargetName] = useState<string>("");
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   // Subscribe to contact messages
   useEffect(() => {
@@ -74,7 +84,9 @@ export function WebsiteMessages() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex flex-col gap-1 text-left">
           <div className="flex items-center gap-2">
-            <h2 className="text-2xl font-bold text-white tracking-tight">Website Messages</h2>
+            <h2 className="text-2xl font-bold text-white tracking-tight">
+              {activeTab === "notices" ? "Live Notice Board" : "Website Messages"}
+            </h2>
             {isFirebaseConfigured ? (
               <span className="flex items-center gap-1 text-[10px] text-emerald-400 bg-emerald-950/30 px-2.5 py-0.5 rounded-full border border-emerald-900/30 font-medium">
                 <Cloud className="w-3 h-3" /> Live
@@ -85,20 +97,57 @@ export function WebsiteMessages() {
               </span>
             )}
           </div>
-          <p className="text-slate-400 text-sm">Review inquiries and contact requests sent from the public website.</p>
+          <p className="text-slate-400 text-sm">
+            {activeTab === "notices"
+              ? "Post, edit, and delete official circulars shown on the public school website."
+              : "Review inquiries and contact requests sent from the public website."}
+          </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setSortOrder(sortOrder === "desc" ? "asc" : "desc")}
-            className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 rounded-xl text-sm transition-colors"
-          >
-            <ArrowUpDown className="w-4 h-4" />
-            <span>Sort: {sortOrder === "desc" ? "Newest" : "Oldest"}</span>
-          </button>
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center bg-slate-900 border border-slate-800 rounded-xl p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab("messages")}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                activeTab === "messages"
+                  ? "bg-amber-500 text-slate-950 shadow"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Mail className="w-3.5 h-3.5" />
+              <span>Messages</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("notices")}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
+                activeTab === "notices"
+                  ? "bg-amber-500 text-slate-950 shadow"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              <span>Notices</span>
+            </button>
+          </div>
+
+          {activeTab === "messages" && (
+            <button
+              onClick={() => setSortOrder(sortOrder === "desc" ? "asc" : "desc")}
+              className="flex items-center gap-1.5 px-3 py-2 bg-slate-900 border border-slate-800 hover:border-slate-700 text-slate-300 rounded-xl text-sm transition-colors"
+            >
+              <ArrowUpDown className="w-4 h-4" />
+              <span>Sort: {sortOrder === "desc" ? "Newest" : "Oldest"}</span>
+            </button>
+          )}
         </div>
       </div>
 
+      {activeTab === "notices" ? (
+        <NoticesManager />
+      ) : (
+        <>
       {/* Main Split Interface */}
       <div className="flex-grow flex gap-6 min-h-[550px]">
         {/* Left Side: Message List */}
@@ -246,6 +295,8 @@ export function WebsiteMessages() {
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

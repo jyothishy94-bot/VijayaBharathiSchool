@@ -202,6 +202,45 @@ INITIAL_CONTACT_MESSAGES = [
     },
 ]
 
+INITIAL_NOTICES = [
+    {
+        "id": "not_001",
+        "title": "Annual Board Exam Timetable 2026",
+        "date": "2026-05-29",
+        "category": "Exam",
+        "content": "Timetable for Class 10 board examinations is available. Exams start June 8th.",
+        "description": "Timetable for Class 10 board examinations is available. Exams start June 8th.",
+        "createdAt": "2026-05-29T09:00:00Z",
+    },
+    {
+        "id": "not_002",
+        "title": "Summer Vacation Announcement",
+        "date": "2026-05-24",
+        "category": "Holiday",
+        "content": "School will close for summer holidays starting June 12, 2026. Reopening on July 15, 2026.",
+        "description": "School will close for summer holidays starting June 12, 2026. Reopening on July 15, 2026.",
+        "createdAt": "2026-05-24T09:00:00Z",
+    },
+    {
+        "id": "not_003",
+        "title": "Uniform Distribution Guidelines",
+        "date": "2026-05-18",
+        "category": "Circular",
+        "content": "New academic uniforms are ready for pickup at the school store. House T-shirts will be issued next week.",
+        "description": "New academic uniforms are ready for pickup at the school store. House T-shirts will be issued next week.",
+        "createdAt": "2026-05-18T09:00:00Z",
+    },
+    {
+        "id": "not_004",
+        "title": "Parent-Teacher Association Meet",
+        "date": "2026-05-10",
+        "category": "Event",
+        "content": "Term-end PTA meeting scheduled for June 2nd, 09:30 AM in the primary school assembly hall.",
+        "description": "Term-end PTA meeting scheduled for June 2nd, 09:30 AM in the primary school assembly hall.",
+        "createdAt": "2026-05-10T09:00:00Z",
+    },
+]
+
 SEATS_FILE = os.path.join(BASE_DIR, "seats.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 ADMISSIONS_FILE = os.path.join(BASE_DIR, "admissions.json")
@@ -781,6 +820,139 @@ def delete_gallery_memory_record(memory_id):
         new_memories = [m for m in memories if m.get("id") != memory_id]
         if len(new_memories) < len(memories):
             save_gallery_memories(new_memories)
+            return True
+        return False
+
+
+# --- Notices Dataset ---
+
+def _normalize_notice_record(raw_notice, fallback_id=""):
+    item = dict(raw_notice or {})
+    notice_id = str(item.get("id") or fallback_id or f"not_{uuid.uuid4().hex[:8]}")
+    text = str(item.get("description") or item.get("message") or item.get("content") or "").strip()
+    date_val = str(item.get("date") or "").strip()
+    if not date_val:
+        ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+        date_val = ist_now.strftime("%Y-%m-%d")
+    created_at = str(item.get("createdAt") or item.get("created_at") or "").strip()
+    if not created_at:
+        created_at = f"{date_val}T00:00:00Z"
+
+    return {
+        "id": notice_id,
+        "category": str(item.get("category") or "CIRCULAR").strip(),
+        "title": str(item.get("title") or "").strip(),
+        "content": text,
+        "description": text,
+        "date": date_val,
+        "createdAt": created_at,
+    }
+
+
+def load_notices():
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("notices", "notices.json", INITIAL_NOTICES)
+                records = []
+                for doc_snap in firestore_db.collection("notices").stream():
+                    records.append(_normalize_notice_record(doc_snap.to_dict(), doc_snap.id))
+                records.sort(
+                    key=lambda x: (str(x.get("date", "")), str(x.get("createdAt", ""))),
+                    reverse=True,
+                )
+                return records
+            except Exception as e:
+                print(f"Warning: Firestore load_notices failed, falling back: {e}")
+
+        read_path = _resolve_read_path("notices.json")
+        if not os.path.exists(read_path):
+            seeded = [_normalize_notice_record(item) for item in INITIAL_NOTICES]
+            try:
+                _write_json_safe("notices.json", seeded)
+            except Exception:
+                pass
+            seeded.sort(
+                key=lambda x: (str(x.get("date", "")), str(x.get("createdAt", ""))),
+                reverse=True,
+            )
+            return seeded
+
+        data = _read_json_safe("notices.json", [])
+        if not isinstance(data, list):
+            return []
+        records = [_normalize_notice_record(item) for item in data if isinstance(item, dict)]
+        records.sort(
+            key=lambda x: (str(x.get("date", "")), str(x.get("createdAt", ""))),
+            reverse=True,
+        )
+        return records
+
+
+def save_notices(notices):
+    with file_lock:
+        _write_json_safe("notices.json", notices)
+
+
+def add_notice_record(new_notice):
+    with file_lock:
+        normalized = _normalize_notice_record(new_notice)
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("notices", "notices.json", INITIAL_NOTICES)
+                firestore_db.collection("notices").document(normalized["id"]).set(normalized)
+                return normalized
+            except Exception as e:
+                print(f"Warning: Firestore add_notice_record failed, falling back: {e}")
+
+        notices = load_notices()
+        notices.insert(0, normalized)
+        save_notices(notices)
+        return normalized
+
+
+def update_notice_record(notice_id, updates):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("notices", "notices.json", INITIAL_NOTICES)
+                doc_ref = firestore_db.collection("notices").document(notice_id)
+                snap = doc_ref.get()
+                if not snap.exists:
+                    return None
+                merged = _normalize_notice_record({**(snap.to_dict() or {}), **updates}, notice_id)
+                doc_ref.set(merged)
+                return merged
+            except Exception as e:
+                print(f"Warning: Firestore update_notice_record failed, falling back: {e}")
+
+        notices = load_notices()
+        for idx, item in enumerate(notices):
+            if item.get("id") == notice_id:
+                merged = _normalize_notice_record({**item, **updates}, notice_id)
+                notices[idx] = merged
+                save_notices(notices)
+                return merged
+        return None
+
+
+def delete_notice_record(notice_id):
+    with file_lock:
+        if firestore_db is not None:
+            try:
+                _ensure_collection_seeded("notices", "notices.json", INITIAL_NOTICES)
+                doc_ref = firestore_db.collection("notices").document(notice_id)
+                if not doc_ref.get().exists:
+                    return False
+                doc_ref.delete()
+                return True
+            except Exception as e:
+                print(f"Warning: Firestore delete_notice_record failed, falling back: {e}")
+
+        notices = load_notices()
+        remaining = [n for n in notices if n.get("id") != notice_id]
+        if len(remaining) < len(notices):
+            save_notices(remaining)
             return True
         return False
 
@@ -1597,6 +1769,80 @@ def delete_memory(memory_id):
         return jsonify({"error": "Memory not found"}), 404
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/notices", methods=["GET", "POST"])
+def notices_collection():
+    if request.method == "GET":
+        notices = load_notices()
+        return _no_store_json(notices)
+
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.json or {}
+    title = str(data.get("title") or "").strip()
+    description = str(
+        data.get("description") or data.get("message") or data.get("content") or ""
+    ).strip()
+    category = str(data.get("category") or "CIRCULAR").strip() or "CIRCULAR"
+
+    if not title or not description:
+        return jsonify({"error": "Title and description are required"}), 400
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    date_val = str(data.get("date") or "").strip() or ist_now.strftime("%Y-%m-%d")
+
+    new_notice = {
+        "id": f"not_{uuid.uuid4().hex[:8]}",
+        "category": category,
+        "title": title,
+        "description": description,
+        "content": description,
+        "date": date_val,
+        "createdAt": now_utc.isoformat().replace("+00:00", "Z"),
+    }
+    saved = add_notice_record(new_notice)
+    return _no_store_json({"success": True, "notice": saved}, 201)
+
+
+@app.route("/api/notices/<string:notice_id>", methods=["PUT", "DELETE"])
+def notice_item(notice_id):
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    if request.method == "PUT":
+        data = request.json or {}
+        updates = {}
+        if "category" in data:
+            updates["category"] = str(data.get("category") or "CIRCULAR").strip() or "CIRCULAR"
+        if "title" in data:
+            title = str(data.get("title") or "").strip()
+            if not title:
+                return jsonify({"error": "Title cannot be empty"}), 400
+            updates["title"] = title
+        if any(k in data for k in ("description", "message", "content")):
+            desc = str(
+                data.get("description") or data.get("message") or data.get("content") or ""
+            ).strip()
+            if not desc:
+                return jsonify({"error": "Description cannot be empty"}), 400
+            updates["description"] = desc
+            updates["content"] = desc
+        if "date" in data and str(data.get("date") or "").strip():
+            updates["date"] = str(data["date"]).strip()
+
+        updated = update_notice_record(notice_id, updates)
+        if not updated:
+            return jsonify({"error": "Notice not found"}), 404
+        return _no_store_json({"success": True, "notice": updated})
+
+    if delete_notice_record(notice_id):
+        return _no_store_json({"success": True, "message": f"Deleted notice {notice_id}."})
+    return jsonify({"error": "Notice not found"}), 404
 
 
 @app.route("/download-apk", methods=["GET"])

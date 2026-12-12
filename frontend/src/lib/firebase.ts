@@ -1195,3 +1195,102 @@ export async function updateIITSeatsConfig(
     throw new Error((await response.text()) || "Failed to update IIT seats");
   }
 }
+
+export interface SchoolNotice {
+  id: string;
+  category: string;
+  title: string;
+  content: string;
+  description?: string;
+  date: string;
+  createdAt?: string;
+}
+
+export type NoticeInput = {
+  category: string;
+  title: string;
+  description: string;
+  date?: string;
+};
+
+async function handleNoticeAdminResponse<T>(response: Response, fallbackMsg: string): Promise<T> {
+  if (!response.ok) {
+    if (response.status === 401) {
+      notifyAdminUnauthorized();
+    }
+    const text = await response.text();
+    let msg = fallbackMsg;
+    try {
+      const parsed = text ? JSON.parse(text) : null;
+      msg = parsed?.error || text || fallbackMsg;
+    } catch {
+      msg = text || fallbackMsg;
+    }
+    throw new Error(msg);
+  }
+  return (await response.json()) as T;
+}
+
+export async function fetchNotices(): Promise<SchoolNotice[]> {
+  const response = await fetch(getBackendUrl("/api/notices"), {
+    method: "GET",
+    cache: "no-store"
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch notices (${response.status})`);
+  }
+  const data = await response.json();
+  return Array.isArray(data)
+    ? data.map((item: any) => ({
+        ...item,
+        content: item.content || item.description || "",
+        description: item.description || item.content || ""
+      }))
+    : [];
+}
+
+export async function createNotice(payload: NoticeInput): Promise<SchoolNotice> {
+  const authHeaders = await getAdminAuthHeaders();
+  const response = await fetch(getBackendUrl("/api/notices"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders
+    },
+    body: JSON.stringify(payload)
+  });
+  const data = await handleNoticeAdminResponse<{ notice: SchoolNotice }>(
+    response,
+    "Failed to create notice"
+  );
+  return data.notice;
+}
+
+export async function updateNotice(
+  noticeId: string,
+  payload: Partial<NoticeInput>
+): Promise<SchoolNotice> {
+  const authHeaders = await getAdminAuthHeaders();
+  const response = await fetch(getBackendUrl(`/api/notices/${encodeURIComponent(noticeId)}`), {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      ...authHeaders
+    },
+    body: JSON.stringify(payload)
+  });
+  const data = await handleNoticeAdminResponse<{ notice: SchoolNotice }>(
+    response,
+    "Failed to update notice"
+  );
+  return data.notice;
+}
+
+export async function deleteNotice(noticeId: string): Promise<void> {
+  const authHeaders = await getAdminAuthHeaders();
+  const response = await fetch(getBackendUrl(`/api/notices/${encodeURIComponent(noticeId)}`), {
+    method: "DELETE",
+    headers: authHeaders
+  });
+  await handleNoticeAdminResponse<{ success: boolean }>(response, "Failed to delete notice");
+}

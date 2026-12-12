@@ -15,7 +15,7 @@ import {
   Armchair
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { subscribeToSeatsMap, SchoolSeatsConfig, getBackendUrl } from "@/lib/firebase";
+import { subscribeToSeatsMap, SchoolSeatsConfig, getBackendUrl, fetchNotices, SchoolNotice } from "@/lib/firebase";
 
 // Carousel Images (Labs, Classrooms, Playgrounds, Library)
 const SLIDER_IMAGES = [
@@ -38,8 +38,8 @@ const SLIDER_IMAGES = [
 ];
 
 export default function Home() {
-  // Notices state from notices.json
-  const [notices, setNotices] = useState<any[]>([]);
+  // Notices state from live backend API
+  const [notices, setNotices] = useState<SchoolNotice[]>([]);
   const [loadingNotices, setLoadingNotices] = useState(true);
   const [seatsMap, setSeatsMap] = useState<SchoolSeatsConfig>({});
   const [iitSeatsMap, setIITSeatsMap] = useState<any>({});
@@ -80,45 +80,30 @@ export default function Home() {
   // Countdown timer state (School Term Reopening Countdown)
   const [timeLeft, setTimeLeft] = useState({ days: 0, hours: 0, minutes: 0 });
 
-  // Fetch notices dynamically
+  // Fetch notices live from backend (/api/notices)
   useEffect(() => {
-    fetch("/data/notices.json")
-      .then((res) => {
-        if (!res.ok) throw new Error("HTTP error " + res.status);
-        return res.json();
-      })
-      .then((data) => {
-        setNotices(data);
-        setLoadingNotices(false);
-      })
-      .catch((err) => {
-        console.warn("Could not load notices from notices.json, falling back:", err);
-        // Fallback default notices
-        setNotices([
-          {
-            id: "fb_01",
-            title: "Annual Board Exam Timetable 2026",
-            date: "2026-05-29",
-            category: "Exam",
-            content: "Class 10 SSC examination schedule is active. Core papers begin June 8th."
-          },
-          {
-            id: "fb_02",
-            title: "Summer Vacation Term",
-            date: "2026-05-24",
-            category: "Holiday",
-            content: "Campus closes for holidays starting June 12, 2026. Resumes July 15, 2026."
-          },
-          {
-            id: "fb_03",
-            title: "Parent-Teacher Consultation Day",
-            date: "2026-05-18",
-            category: "Event",
-            content: "Final PTA review meeting scheduled for June 2nd, 09:30 AM."
-          }
-        ]);
-        setLoadingNotices(false);
-      });
+    let active = true;
+    const loadLiveNotices = async () => {
+      try {
+        const data = await fetchNotices();
+        if (active) {
+          setNotices(data);
+        }
+      } catch (err) {
+        console.warn("Could not load live notices:", err);
+      } finally {
+        if (active) {
+          setLoadingNotices(false);
+        }
+      }
+    };
+
+    loadLiveNotices();
+    const interval = setInterval(loadLiveNotices, 15000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   // Auto-play Image Slider (5-second intervals)
@@ -317,9 +302,13 @@ export default function Home() {
                     >
                       <div className="flex justify-between items-center">
                         <span className={`text-[9px] font-bold uppercase px-1.5 py-0.5 rounded ${
-                          notice.category === "Exam" ? "bg-red-100 text-red-700" :
-                          notice.category === "Holiday" ? "bg-amber-100 text-[#ffb300]" :
-                          "bg-sky-100 text-sky-700"
+                          ["EXAM", "URGENT"].includes((notice.category || "").toUpperCase())
+                            ? "bg-red-100 text-red-700"
+                            : (notice.category || "").toUpperCase() === "HOLIDAY"
+                            ? "bg-amber-100 text-[#ffb300]"
+                            : (notice.category || "").toUpperCase() === "GENERAL"
+                            ? "bg-slate-200 text-slate-700"
+                            : "bg-sky-100 text-sky-700"
                         }`}>
                           {notice.category}
                         </span>
@@ -331,7 +320,7 @@ export default function Home() {
                         {notice.title}
                       </h4>
                       <p className="text-[11px] text-slate-500 leading-relaxed mt-0.5">
-                        {notice.content}
+                        {notice.content || notice.description}
                       </p>
                     </div>
                   ))
