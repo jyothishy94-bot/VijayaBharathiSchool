@@ -2,5 +2,6 @@ flask
 flask-cors
 python-docx
 gunicorn
+requests
 google-genai
 firebase-admin

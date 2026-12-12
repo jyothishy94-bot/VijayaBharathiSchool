@@ -9,6 +9,11 @@ import threading
 from flask import Flask, request, jsonify, send_file, make_response
 from flask_cors import CORS
 
+try:
+    import requests
+except ImportError:
+    requests = None
+
 # Import python-docx for dynamic in-memory document generation
 try:
     import docx
@@ -121,6 +126,9 @@ VALID_CLASSES = [
 DEFAULT_ADMISSIONS_CLOSED_MESSAGE = (
     "Admissions are currently closed. Please check back later or contact the school office."
 )
+
+PRIMARY_GEMINI_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_GEMINI_MODEL = "gemini-3.8-flash"
 
 DEFAULT_IIT_SEATS = {
     "Class 6": {"total": 10, "allocated": 0},
@@ -813,11 +821,14 @@ def verify_auth_token():
 @app.route("/api/health", methods=["GET"])
 def health_check():
     admin_password = ADMIN_PASSWORD or os.environ.get("ADMIN_PASSWORD", "").strip()
-    return jsonify({
+    gemini_key = _resolve_gemini_api_key()
+    return _no_store_json({
         "status": "ok",
         "storage": "firestore" if firestore_db is not None else "tmp_fallback",
         "admin_password_configured": bool(admin_password),
         "firebase_initialized": firebase_app is not None,
+        "gemini_api_key_configured": bool(gemini_key),
+        "gemini_model": PRIMARY_GEMINI_MODEL,
     })
 
 
@@ -1068,6 +1079,127 @@ def delete_admission_route():
     return jsonify({"error": "Admission record not found"}), 404
 
 
+def _resolve_gemini_api_key(settings=None):
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    google_env_key = os.environ.get("GOOGLE_API_KEY", "").strip()
+    if google_env_key:
+        return google_env_key
+    if settings is None:
+        settings = load_settings()
+    for field in ("GEMINI_API_KEY", "gemini_api_key", "api_key"):
+        val = settings.get(field)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _build_live_seats_context(settings):
+    admissions_open = settings.get("admissions_open", True)
+    lines = [
+        f"Overall Admissions Status: {'OPEN' if admissions_open else 'CLOSED'}"
+    ]
+    if not admissions_open:
+        closed_msg = settings.get("admissions_closed_message") or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+        lines.append(f"Closed Notice: {closed_msg}")
+
+    seats = load_seats()
+    for cls in VALID_CLASSES:
+        cls_info = seats.get(cls, {})
+        avail = cls_info.get("availableSeats", 0)
+        status = cls_info.get("status", "House Full")
+        lines.append(f"- {cls}: {avail} seats available ({status})")
+
+    iit_map = settings.get("iit_seats", {})
+    if isinstance(iit_map, dict) and iit_map:
+        lines.append("IIT Foundation Track Seats:")
+        for cls in ("Class 6", "Class 7", "Class 8", "Class 9"):
+            cls_iit = iit_map.get(cls, {"total": 10, "allocated": 0})
+            total = cls_iit.get("total", 10)
+            allocated = cls_iit.get("allocated", 0)
+            remaining = max(0, total - allocated)
+            lines.append(f"- {cls} IIT Foundation: {remaining} of {total} seats available")
+
+    return "\n".join(lines)
+
+
+def _sanitize_error_reason(text, api_key=""):
+    msg = str(text or "Unknown error").strip().replace("\n", " ")
+    if api_key:
+        msg = msg.replace(api_key, "[REDACTED]")
+    return msg[:180]
+
+
+def _call_gemini_model(api_key, model_name, system_instruction, user_message):
+    if requests is not None:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        payload = {
+            "system_instruction": {
+                "parts": [{"text": system_instruction}]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": user_message}],
+                }
+            ],
+            "generationConfig": {
+                "maxOutputTokens": 400,
+                "temperature": 0.4,
+            },
+        }
+        resp = requests.post(
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            json=payload,
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            err_detail = f"HTTP {resp.status_code}"
+            try:
+                err_json = resp.json().get("error") or {}
+                err_status = err_json.get("status") or ""
+                err_msg = err_json.get("message") or ""
+                detail_parts = [p for p in (err_status, err_msg) if p]
+                if detail_parts:
+                    err_detail = f"HTTP {resp.status_code}: {' - '.join(detail_parts)}"
+            except Exception:
+                pass
+            raise RuntimeError(f"{model_name} failed ({err_detail})")
+
+        resp_json = resp.json()
+        candidates = resp_json.get("candidates") or []
+        if candidates:
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            reply_text = "".join(
+                p.get("text", "") for p in parts if isinstance(p, dict)
+            ).strip()
+            if reply_text:
+                return reply_text
+        raise RuntimeError(f"{model_name} returned an empty response")
+
+    if genai and genai_types:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=model_name,
+            contents=user_message,
+            config=genai_types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                max_output_tokens=400,
+            ),
+        )
+        reply_text = (response.text or "").strip()
+        if reply_text:
+            return reply_text
+        raise RuntimeError(f"{model_name} returned an empty response")
+
+    raise RuntimeError("No Gemini HTTP client or SDK installed on server")
+
+
 @app.route("/api/admin/chat-config", methods=["GET", "POST"])
 def chat_config():
     is_authorized, result = verify_auth_token()
@@ -1092,7 +1224,7 @@ def chat_config():
 
         if new_api_key is not None:
             settings = load_settings()
-            settings["GEMINI_API_KEY"] = new_api_key
+            settings["GEMINI_API_KEY"] = str(new_api_key).strip()
             save_settings(settings)
 
         return jsonify({"success": True, "message": "Chatbot configuration updated successfully."})
@@ -1101,42 +1233,46 @@ def chat_config():
 @app.route("/api/chat", methods=["POST"])
 def chat():
     data = request.json or {}
-    message = data.get("message", "")
+    message = str(data.get("message") or "").strip()
 
     if not message:
         return jsonify({"error": "Message is required"}), 400
 
     settings = load_settings()
-    api_key = settings.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    api_key = _resolve_gemini_api_key(settings)
 
-    if not api_key or not genai or not genai_types:
-        return jsonify({"error": "Gemini API integration is currently offline due to configuration"}), 503
+    if not api_key:
+        return jsonify({
+            "error": "Gemini API integration is not configured",
+            "reason": "Missing GEMINI_API_KEY",
+        }), 503
 
-    try:
-        website_context = load_website_data()
+    website_context = load_website_data()
+    live_seats_context = _build_live_seats_context(settings)
 
-        system_instruction = (
-            "You are the official AI guide for Vijaya Bharathi High School. Your only source of truth is the provided website data.\n"
-            "- If the user's question can be answered using the website data, provide a clear and polite answer.\n"
-            "- If the user asks for a date, event, fee, or detail that is NOT explicitly mentioned in the website data, do not attempt to guess. "
-            "Instead, immediately output this exact message: 'That information is not available on the website. Please contact the school office directly at +91 8571 223047 for assistance.'\n\n"
-            "Official Website Data:\n"
-            f"{website_context}"
-        )
+    system_instruction = (
+        "You are the official AI guide for Vijaya Bharathi High School.\n"
+        "Follow these rules strictly:\n"
+        "1. For simple greetings, welcomes, and pleasantries (such as 'Hi', 'Hello', 'Hey', 'Good morning', 'Good afternoon', 'How are you', 'Thanks', 'Thank you'), respond warmly, politely, and naturally as the school's helpful AI guide, and briefly invite them to ask about admissions, school timings, facilities, or transport. Never reply to a greeting with 'That information is not available on the website.'\n"
+        "2. For factual questions about the school, admissions, or seat availability, answer clearly and accurately using ONLY the provided Official Website Data and Live Admissions & Seat Availability below.\n"
+        "3. If the user asks for a specific date, event, fee, or factual detail that is NOT explicitly present in the provided data, do not guess. Instead, reply with: 'That information is not available on the website. Please contact the school office directly at +91 8571 223047 for assistance.'\n\n"
+        f"Live Admissions & Seat Availability:\n{live_seats_context}\n\n"
+        f"Official Website Data:\n{website_context}"
+    )
 
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=message,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                max_output_tokens=300,
-            ),
-        )
-        return jsonify({"response": response.text or ""})
-    except Exception as e:
-        print(f"Gemini API Error: {e}")
-        return jsonify({"error": "Failed to communicate with Gemini API"}), 502
+    last_error = None
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+        try:
+            reply_text = _call_gemini_model(api_key, model_name, system_instruction, message)
+            return jsonify({"response": reply_text, "model": model_name})
+        except Exception as e:
+            last_error = _sanitize_error_reason(e, api_key)
+            print(f"Gemini API Error ({model_name}): {last_error}")
+
+    return jsonify({
+        "error": "Failed to communicate with Gemini API",
+        "reason": last_error or "Unknown Gemini API error",
+    }), 502
 
 
 @app.route("/api/admin/download-admissions", methods=["GET"])

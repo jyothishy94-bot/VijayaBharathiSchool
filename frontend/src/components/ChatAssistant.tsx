@@ -51,27 +51,21 @@ export function ChatAssistant() {
       });
 
       if (!response.ok) {
-        throw new Error(`Server returned status: ${response.status}`);
+        const errData = await response.json().catch(() => null);
+        throw new Error(errData?.reason || errData?.error || `Server returned status: ${response.status}`);
       }
 
       const data = await response.json();
       if (data.response) {
         setMessages((prev) => [...prev, { role: "assistant", text: data.response }]);
       } else if (data.error) {
-        throw new Error(data.error);
+        throw new Error(data.reason || data.error);
       } else {
         throw new Error("Invalid response payload from server.");
       }
     } catch (err: any) {
       console.error("Chatbot transmission error:", err);
       setErrorMsg("Sorry, I could not connect to the school assistant. Please try again.");
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "assistant",
-          text: "That information is not available on the website. Please contact the school office directly at +91 8571 223047 for assistance."
-        }
-      ]);
     } finally {
       setIsSending(false);
     }
