@@ -29,6 +29,7 @@ app = Flask(__name__)
 
 # Configure CORS for live Vercel deployment, custom CORS_ORIGINS, and Capacitor Android WebView origins
 ALLOWED_CORS_ORIGINS = [
+    "https://vijayabharathischool-rkyr.vercel.app",
     "https://localhost",
     "http://localhost",
     "capacitor://localhost",

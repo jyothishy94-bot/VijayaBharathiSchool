@@ -30,7 +30,7 @@ jobs:
       - name: Install frontend dependencies and build web bundle
         working-directory: frontend
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://vijayabharathischool-rkyr.vercel.app' }}
         run: |
           npm ci
           npm run build
