@@ -3,9 +3,10 @@ import io
 import re
 import hmac
 import json
+import uuid
 import datetime
 import threading
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, make_response
 from flask_cors import CORS
 
 # Import python-docx for dynamic in-memory document generation
@@ -116,6 +117,10 @@ VALID_CLASSES = [
     "Class 1", "Class 2", "Class 3", "Class 4", "Class 5",
     "Class 6", "Class 7", "Class 8", "Class 9", "Class 10"
 ]
+
+DEFAULT_ADMISSIONS_CLOSED_MESSAGE = (
+    "Admissions are currently closed. Please check back later or contact the school office."
+)
 
 DEFAULT_IIT_SEATS = {
     "Class 6": {"total": 10, "allocated": 0},
@@ -297,6 +302,29 @@ def _ensure_collection_seeded(collection_name, filename, default_items):
             print(f"Warning: Failed seeding Firestore collection {collection_name}: {e}")
 
 
+def _no_store_json(payload, status=200):
+    response = make_response(jsonify(payload), status)
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+    return response
+
+
+def _generate_reference_code(existing_admissions=None):
+    existing_codes = set()
+    if isinstance(existing_admissions, list):
+        for adm in existing_admissions:
+            if isinstance(adm, dict):
+                if adm.get("referenceCode"):
+                    existing_codes.add(str(adm["referenceCode"]))
+                if adm.get("id"):
+                    existing_codes.add(str(adm["id"]))
+
+    for _ in range(10):
+        candidate = f"VBHS-{uuid.uuid4().hex[:6].upper()}"
+        if candidate not in existing_codes:
+            return candidate
+    return f"VBHS-{uuid.uuid4().hex[:8].upper()}"
+
+
 # --- Settings Dataset ---
 
 def _normalize_settings(data):
@@ -306,6 +334,13 @@ def _normalize_settings(data):
         data["iit_seats"] = json.loads(json.dumps(DEFAULT_IIT_SEATS))
     if "approvePublicGalleryPosts" not in data:
         data["approvePublicGalleryPosts"] = True
+    if "admissions_open" not in data or not isinstance(data["admissions_open"], bool):
+        data["admissions_open"] = bool(data.get("admissions_open", True))
+    closed_msg = data.get("admissions_closed_message")
+    if not isinstance(closed_msg, str) or not closed_msg.strip():
+        data["admissions_closed_message"] = DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+    else:
+        data["admissions_closed_message"] = closed_msg.strip()
     return data
 
 
@@ -434,6 +469,8 @@ def load_admissions():
                 for doc_snap in firestore_db.collection("admissions").stream():
                     item = doc_snap.to_dict() or {}
                     item.setdefault("id", doc_snap.id)
+                    if not item.get("referenceCode"):
+                        item["referenceCode"] = str(item.get("id") or doc_snap.id)
                     records.append(item)
                 records.sort(key=lambda x: str(x.get("submissionDate", "")), reverse=True)
                 return records
@@ -443,6 +480,9 @@ def load_admissions():
         read_path = _resolve_read_path("admissions.json")
         if not os.path.exists(read_path):
             seeded = json.loads(json.dumps(INITIAL_ADMISSIONS))
+            for item in seeded:
+                if not item.get("referenceCode"):
+                    item["referenceCode"] = str(item.get("id", ""))
             try:
                 _write_json_safe("admissions.json", seeded)
             except Exception:
@@ -450,7 +490,12 @@ def load_admissions():
             return seeded
 
         data = _read_json_safe("admissions.json", [])
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        for item in data:
+            if isinstance(item, dict) and not item.get("referenceCode"):
+                item["referenceCode"] = str(item.get("id", ""))
+        return data
 
 
 def save_admissions(admissions):
@@ -797,15 +842,23 @@ def check_seats():
     if grade not in VALID_CLASSES:
         return jsonify({"error": f"Invalid class name: {grade}"}), 400
 
+    settings = load_settings()
+    if not settings.get("admissions_open", True):
+        return _no_store_json({
+            "available": False,
+            "seats_left": 0,
+            "admissions_open": False,
+            "message": settings.get("admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE),
+        })
+
     seats = load_seats()
     class_config = seats.get(grade, {"availableSeats": 0, "status": "House Full"})
     standard_available = class_config.get("availableSeats", 0)
 
     if standard_available <= 0:
-        return jsonify({"available": False, "seats_left": 0})
+        return _no_store_json({"available": False, "seats_left": 0, "admissions_open": True})
 
     if track == "IIT_FOUNDATION":
-        settings = load_settings()
         iit_map = settings.get("iit_seats", {})
         class_iit = iit_map.get(grade, {"total": 10, "allocated": 0})
         total_iit = class_iit.get("total", 10)
@@ -813,19 +866,24 @@ def check_seats():
         iit_available = max(0, total_iit - allocated_iit)
 
         if iit_available <= 0:
-            return jsonify({"available": False, "seats_left": 0})
+            return _no_store_json({"available": False, "seats_left": 0, "admissions_open": True})
 
-        return jsonify({"available": True, "seats_left": min(standard_available, iit_available)})
+        return _no_store_json({
+            "available": True,
+            "seats_left": min(standard_available, iit_available),
+            "admissions_open": True,
+        })
 
-    return jsonify({"available": True, "seats_left": standard_available})
+    return _no_store_json({"available": True, "seats_left": standard_available, "admissions_open": True})
 
 
 @app.route("/api/seats", methods=["GET"])
 def get_seats():
     seats = load_seats()
-    return jsonify(seats)
+    return _no_store_json(seats)
 
 
+@app.route("/api/admissions", methods=["POST"])
 @app.route("/api/submit-admission", methods=["POST"])
 def submit_admission():
     data = request.json or {}
@@ -850,6 +908,11 @@ def submit_admission():
         return jsonify({"error": f"Invalid class name: {grade}"}), 400
 
     with file_lock:
+        settings = load_settings()
+        if not settings.get("admissions_open", True):
+            closed_msg = settings.get("admissions_closed_message") or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+            return jsonify({"error": closed_msg}), 403
+
         # 1. Operational Check Sequence: Verify seat availability first
         seats = load_seats()
         class_config = seats.get(grade, {"availableSeats": 0, "status": "House Full"})
@@ -860,7 +923,6 @@ def submit_admission():
 
         # 2. Operational Check Sequence: Verify IIT seat cap if stream is IIT_FOUNDATION
         if stream == "IIT_FOUNDATION":
-            settings = load_settings()
             iit_map = settings.get("iit_seats", {})
             class_iit = iit_map.get(grade, {"total": 10, "allocated": 0})
             total_iit_seats = class_iit.get("total", 10)
@@ -880,8 +942,11 @@ def submit_admission():
         save_seats(seats)
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
+        existing_admissions = load_admissions()
+        reference_code = _generate_reference_code(existing_admissions)
         new_record = {
-            "id": f"adm_{int(now_utc.timestamp() * 1000)}",
+            "id": reference_code,
+            "referenceCode": reference_code,
             "studentName": student_name,
             "guardianName": guardian_name,
             "phone": phone,
@@ -903,6 +968,9 @@ def submit_admission():
 
     return jsonify({
         "success": True,
+        "id": reference_code,
+        "referenceCode": reference_code,
+        "admission": new_record,
         "message": f"Admission form submitted successfully for {student_name} in {grade}.",
         "seats": seats,
     })
@@ -951,6 +1019,7 @@ def update_seats():
     })
 
 
+@app.route("/api/admissions", methods=["GET"])
 @app.route("/api/admin/admissions", methods=["GET"])
 def get_admissions():
     is_authorized, _ = verify_auth_token()
@@ -958,7 +1027,7 @@ def get_admissions():
         return jsonify({"error": "Unauthorized"}), 401
 
     admissions = load_admissions()
-    return jsonify(admissions)
+    return _no_store_json(admissions)
 
 
 @app.route("/api/admin/update-admission-status", methods=["POST"])
@@ -1086,9 +1155,10 @@ def download_admissions():
     doc = docx.Document()
     doc.add_heading("Vijaya Bharathi School - Admissions 2026", 0)
 
-    table = doc.add_table(rows=1, cols=7)
+    table = doc.add_table(rows=1, cols=8)
     hdr_cells = table.rows[0].cells
     headers = [
+        "Reference Code",
         "Date/Time",
         "Student Name",
         "Parent Name",
@@ -1105,13 +1175,15 @@ def download_admissions():
 
     for adm in admissions:
         row_cells = table.add_row().cells
-        row_cells[0].text = str(adm.get("submissionDate", ""))
-        row_cells[1].text = str(adm.get("studentName", ""))
-        row_cells[2].text = str(adm.get("guardianName") or adm.get("parentName") or "")
-        row_cells[3].text = str(adm.get("phone") or adm.get("parentPhone") or "")
-        row_cells[4].text = str(adm.get("grade") or adm.get("className") or "")
-        row_cells[5].text = str(adm.get("email", ""))
-        row_cells[6].text = str(adm.get("address", ""))
+        ref_code = str(adm.get("referenceCode") or adm.get("id") or "")
+        row_cells[0].text = ref_code
+        row_cells[1].text = str(adm.get("submissionDate", ""))
+        row_cells[2].text = str(adm.get("studentName", ""))
+        row_cells[3].text = str(adm.get("guardianName") or adm.get("parentName") or "")
+        row_cells[4].text = str(adm.get("phone") or adm.get("parentPhone") or "")
+        row_cells[5].text = str(adm.get("grade") or adm.get("className") or "")
+        row_cells[6].text = str(adm.get("email", ""))
+        row_cells[7].text = str(adm.get("address", ""))
 
     doc_buffer = io.BytesIO()
     doc.save(doc_buffer)
@@ -1179,15 +1251,45 @@ def delete_contact_message_route():
     return jsonify({"error": "Message not found"}), 404
 
 
-@app.route("/api/settings", methods=["GET"])
+@app.route("/api/settings", methods=["GET", "PUT"])
 def public_settings():
-    settings = load_settings()
-    return jsonify({
-        "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True)
+    if request.method == "GET":
+        settings = load_settings()
+        return _no_store_json({
+            "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+            "admissions_open": settings.get("admissions_open", True),
+            "admissions_closed_message": settings.get(
+                "admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+            ),
+        })
+
+    is_authorized, _ = verify_auth_token()
+    if not is_authorized:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.json or {}
+    with file_lock:
+        settings = load_settings()
+        if "approvePublicGalleryPosts" in data:
+            settings["approvePublicGalleryPosts"] = bool(data["approvePublicGalleryPosts"])
+        if "admissions_open" in data:
+            settings["admissions_open"] = bool(data["admissions_open"])
+        if "admissions_closed_message" in data:
+            msg = str(data.get("admissions_closed_message") or "").strip()
+            settings["admissions_closed_message"] = msg or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+        save_settings(settings)
+
+    return _no_store_json({
+        "success": True,
+        "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+        "admissions_open": settings.get("admissions_open", True),
+        "admissions_closed_message": settings.get(
+            "admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+        ),
     })
 
 
-@app.route("/api/admin/settings", methods=["GET", "POST"])
+@app.route("/api/admin/settings", methods=["GET", "POST", "PUT"])
 def admin_settings():
     is_authorized, result = verify_auth_token()
     if not is_authorized:
@@ -1195,26 +1297,42 @@ def admin_settings():
 
     if request.method == "GET":
         settings = load_settings()
-        return jsonify({
-            "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True)
+        return _no_store_json({
+            "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+            "admissions_open": settings.get("admissions_open", True),
+            "admissions_closed_message": settings.get(
+                "admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+            ),
         })
 
-    elif request.method == "POST":
-        data = request.json or {}
-        approve_public_gallery_posts = data.get("approvePublicGalleryPosts", True)
-
+    data = request.json or {}
+    with file_lock:
         settings = load_settings()
-        settings["approvePublicGalleryPosts"] = approve_public_gallery_posts
+        if "approvePublicGalleryPosts" in data:
+            settings["approvePublicGalleryPosts"] = bool(data["approvePublicGalleryPosts"])
+        if "admissions_open" in data:
+            settings["admissions_open"] = bool(data["admissions_open"])
+        if "admissions_closed_message" in data:
+            msg = str(data.get("admissions_closed_message") or "").strip()
+            settings["admissions_closed_message"] = msg or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
         save_settings(settings)
 
-        return jsonify({"success": True, "message": "App settings updated successfully."})
+    return _no_store_json({
+        "success": True,
+        "message": "App settings updated successfully.",
+        "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+        "admissions_open": settings.get("admissions_open", True),
+        "admissions_closed_message": settings.get(
+            "admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+        ),
+    })
 
 
 @app.route("/api/settings/iit-seats", methods=["GET", "PUT"])
 def iit_seats_settings():
     if request.method == "GET":
         settings = load_settings()
-        return jsonify(settings.get("iit_seats", DEFAULT_IIT_SEATS))
+        return _no_store_json(settings.get("iit_seats", DEFAULT_IIT_SEATS))
 
     elif request.method == "PUT":
         is_authorized, _ = verify_auth_token()

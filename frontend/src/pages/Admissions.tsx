@@ -18,7 +18,9 @@ import {
   submitAdmissionForm, 
   uploadDocumentFile, 
   VALID_CLASSES,
-  getBackendUrl
+  getBackendUrl,
+  fetchPublicSettings,
+  DEFAULT_ADMISSIONS_CLOSED_MESSAGE
 } from "@/lib/firebase";
 
 export default function Admissions() {
@@ -27,6 +29,9 @@ export default function Admissions() {
   const [errorMsg, setErrorMsg] = useState("");
   const [seatsAvailable, setSeatsAvailable] = useState(true);
   const [checkingSeats, setCheckingSeats] = useState(false);
+  const [admissionsOpen, setAdmissionsOpen] = useState(true);
+  const [admissionsClosedMessage, setAdmissionsClosedMessage] = useState(DEFAULT_ADMISSIONS_CLOSED_MESSAGE);
+  const [submittedReferenceCode, setSubmittedReferenceCode] = useState("");
 
   const [formData, setFormData] = useState({
     studentName: "",
@@ -40,16 +45,48 @@ export default function Admissions() {
     previousSchool: ""
   });
 
+  // Fetch global admissions_open status with no-store cache
+  useEffect(() => {
+    let active = true;
+    const loadAdmissionsStatus = async () => {
+      try {
+        const settings = await fetchPublicSettings();
+        if (active) {
+          setAdmissionsOpen(settings.admissions_open ?? true);
+          setAdmissionsClosedMessage(
+            settings.admissions_closed_message || DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+          );
+        }
+      } catch (err) {
+        console.warn("Failed to fetch admissions status:", err);
+      }
+    };
+
+    loadAdmissionsStatus();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   // Event listener hook to check seat availability reactively
   useEffect(() => {
     let active = true;
     const checkSeatAvailability = async () => {
       setCheckingSeats(true);
       try {
-        const response = await fetch(getBackendUrl(`/api/seats/check?class=${encodeURIComponent(formData.grade)}&track=${encodeURIComponent(formData.stream)}`));
+        const response = await fetch(
+          getBackendUrl(`/api/seats/check?class=${encodeURIComponent(formData.grade)}&track=${encodeURIComponent(formData.stream)}`),
+          { cache: "no-store" }
+        );
         if (response.ok && active) {
           const res = await response.json();
           setSeatsAvailable(res.available);
+          if (res.admissions_open === false) {
+            setAdmissionsOpen(false);
+            if (res.message) {
+              setAdmissionsClosedMessage(res.message);
+            }
+          }
         }
       } catch (err) {
         console.warn("Failed to check seat availability:", err);
@@ -229,7 +266,7 @@ export default function Admissions() {
         setTcUrl(uploadedTC);
       }
 
-      await submitAdmissionForm({
+      const result = await submitAdmissionForm({
         studentName: formData.studentName,
         guardianName: formData.guardianName,
         phone: formData.phone,
@@ -246,6 +283,7 @@ export default function Admissions() {
         previousSchool: requiresPreviousSchool() ? formData.previousSchool : ""
       });
 
+      setSubmittedReferenceCode(result.referenceCode);
       setStage(4);
     } catch (err: any) {
       console.error("Submission failed:", err);
@@ -267,7 +305,28 @@ export default function Admissions() {
         </p>
       </div>
 
-      {/* Progress Stepper */}
+      {!admissionsOpen ? (
+        <div className="bg-white border border-rose-200 rounded-2xl p-8 shadow-sm text-center flex flex-col items-center gap-4">
+          <div className="p-3 bg-rose-50 text-rose-600 rounded-full border border-rose-100">
+            <AlertTriangle className="w-8 h-8" />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <h3 className="text-xl font-bold text-slate-900 font-serif">
+              Admissions Currently Closed
+            </h3>
+            <p className="text-sm text-slate-600 max-w-md mx-auto leading-relaxed">
+              {admissionsClosedMessage}
+            </p>
+          </div>
+          <div className="pt-2">
+            <Link href="/">
+              <Button variant="outline">Back to Home</Button>
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <>
+          {/* Progress Stepper */}
       <div className="flex justify-between items-center bg-white border border-slate-150 p-4 rounded-2xl shadow-sm">
         {stepTitles.map((step) => (
           <div key={step.num} className="flex items-center gap-2">
@@ -677,7 +736,7 @@ export default function Admissions() {
             </div>
 
             <div className="bg-slate-50 border border-slate-150 p-4 rounded-xl text-xs font-mono text-slate-600">
-              Reference ID: <span className="font-bold text-slate-800">VBHS-{Date.now().toString().slice(-6)}</span>
+              Reference ID: <span className="font-bold text-slate-800">{submittedReferenceCode}</span>
             </div>
 
             <div className="border-t border-slate-100 pt-6 w-full flex justify-center gap-4">
@@ -693,8 +752,12 @@ export default function Admissions() {
                     grade: "LKG",
                     email: "",
                     address: "",
-                    birthDate: ""
+                    birthDate: "",
+                    stream: "General",
+                    previousSchool: ""
                   });
+                  setSubmittedReferenceCode("");
+                  setErrorMsg("");
                   setPhotoFile(null);
                   setBirthCertFile(null);
                   setAadhaarFile(null);
@@ -710,6 +773,8 @@ export default function Admissions() {
         )}
 
       </div>
+        </>
+      )}
     </div>
   );
 }

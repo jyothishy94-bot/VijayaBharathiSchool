@@ -165,9 +165,25 @@ export function Dashboard() {
   };
 
   // Filter & Sort list of admissions
-  const filteredStudents = admissions.filter((student) =>
-    student.studentName.toLowerCase().includes(searchQuery.toLowerCase())
-  ).sort((a, b) => {
+  const normalizeSearchToken = (value: string) =>
+    value.toLowerCase().replace(/[\s-]+/g, "");
+
+  const trimmedQuery = searchQuery.trim();
+  const queryLower = trimmedQuery.toLowerCase();
+  const queryNormalized = normalizeSearchToken(trimmedQuery);
+
+  const filteredStudents = admissions.filter((student) => {
+    if (!trimmedQuery) return true;
+    const refCode = student.referenceCode || student.id || "";
+    return (
+      normalizeSearchToken(refCode).includes(queryNormalized) ||
+      normalizeSearchToken(student.id || "").includes(queryNormalized) ||
+      (student.studentName || "").toLowerCase().includes(queryLower) ||
+      (student.guardianName || "").toLowerCase().includes(queryLower) ||
+      normalizeSearchToken(student.phone || "").includes(queryNormalized) ||
+      (student.grade || "").toLowerCase().includes(queryLower)
+    );
+  }).sort((a, b) => {
     const timeA = new Date(a.submissionDate).getTime();
     const timeB = new Date(b.submissionDate).getTime();
     return sortOrder === "desc" ? timeB - timeA : timeA - timeB;
@@ -264,7 +280,7 @@ export function Dashboard() {
             <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
             <input
               type="text"
-              placeholder="Search by student name..."
+              placeholder="Search by ref code, student, parent, phone, or class..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-850 hover:border-slate-800 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 rounded-xl text-sm text-slate-100 placeholder-slate-500 outline-none transition-all"
@@ -307,6 +323,9 @@ export function Dashboard() {
                           {student.studentName}
                         </h4>
                         <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs text-slate-400">
+                          <span className="px-1.5 py-0.5 bg-slate-900 rounded border border-slate-800 text-amber-400 font-mono font-semibold text-[11px]">
+                            {student.referenceCode || student.id}
+                          </span>
                           <span className="px-1.5 py-0.5 bg-slate-900 rounded border border-slate-800 text-slate-300 font-medium">
                             {student.grade}
                           </span>
@@ -701,7 +720,9 @@ function StudentDetails({ student, onClose, onStatusUpdate, onDelete, onViewDocu
         <div className="flex flex-col gap-4 text-left">
           <div>
             <h3 className="text-xl font-bold text-white">{student.studentName}</h3>
-            <p className="text-xs text-slate-500 font-mono mt-0.5">ID: {student.id}</p>
+            <p className="text-xs text-amber-400 font-mono font-semibold mt-0.5">
+              Ref Code: {student.referenceCode || student.id}
+            </p>
           </div>
 
           <div className="border-t border-slate-900 my-1"></div>

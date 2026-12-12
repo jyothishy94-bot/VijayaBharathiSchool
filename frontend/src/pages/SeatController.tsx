@@ -1,6 +1,17 @@
 import React, { useState, useEffect } from "react";
-import { Armchair, Plus, Minus, CheckCircle2, AlertTriangle, RefreshCw, Cloud, CloudOff, Save, Check } from "lucide-react";
-import { subscribeToSeatsMap, updateClassSeats, updateIITSeatsConfig, isFirebaseConfigured, VALID_CLASSES, SchoolSeatsConfig, ClassSeatConfig, getBackendUrl } from "@/lib/firebase";
+import { Armchair, Plus, Minus, CheckCircle2, AlertTriangle, RefreshCw, Cloud, CloudOff, Save, Check, Lock, Unlock } from "lucide-react";
+import {
+  subscribeToSeatsMap,
+  updateClassSeats,
+  updateIITSeatsConfig,
+  subscribeToAppSettings,
+  updateAdmissionsOpenStatus,
+  isFirebaseConfigured,
+  VALID_CLASSES,
+  SchoolSeatsConfig,
+  ClassSeatConfig,
+  getBackendUrl
+} from "@/lib/firebase";
 
 export interface IITClassConfig {
   total: number;
@@ -23,8 +34,19 @@ export function SeatController() {
   const [pendingIITChanges, setPendingIITChanges] = useState<{ [className: string]: boolean }>({});
   const [isIITSyncing, setIsIITSyncing] = useState<{ [key: string]: boolean }>({});
 
+  const [admissionsOpen, setAdmissionsOpen] = useState(true);
+  const [isTogglingAdmissions, setIsTogglingAdmissions] = useState(false);
+
   const [errorMsg, setErrorMsg] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
+
+  // Subscribe to global admissions_open setting
+  useEffect(() => {
+    const unsubscribe = subscribeToAppSettings((settings) => {
+      setAdmissionsOpen(settings.admissions_open ?? true);
+    });
+    return () => unsubscribe();
+  }, []);
 
   // Subscribe to real-time seats configuration map
   useEffect(() => {
@@ -52,7 +74,9 @@ export function SeatController() {
     let active = true;
     const pollIIT = async () => {
       try {
-        const response = await fetch(getBackendUrl("/api/settings/iit-seats"));
+        const response = await fetch(getBackendUrl("/api/settings/iit-seats"), {
+          cache: "no-store"
+        });
         if (response.ok && active) {
           const data = await response.json();
           setIITSeatsMap(data);
@@ -197,6 +221,28 @@ export function SeatController() {
     }
   };
 
+  const handleToggleAdmissions = async () => {
+    const nextOpen = !admissionsOpen;
+    setIsTogglingAdmissions(true);
+    setErrorMsg("");
+    setSuccessMsg("");
+
+    try {
+      const updated = await updateAdmissionsOpenStatus(nextOpen);
+      setAdmissionsOpen(updated.admissions_open ?? nextOpen);
+      setSuccessMsg(
+        nextOpen
+          ? "Admissions have been reopened for public applications."
+          : "Admissions have been closed completely on the website."
+      );
+    } catch (err: any) {
+      console.error("Failed to toggle admissions state:", err);
+      setErrorMsg(`Failed to update admissions status: ${err.message || "Unknown error"}`);
+    } finally {
+      setIsTogglingAdmissions(false);
+    }
+  };
+
   return (
     <div className="max-w-6xl mx-auto flex flex-col gap-6">
       {/* Title section */}
@@ -217,6 +263,38 @@ export function SeatController() {
           <p className="text-slate-400 text-sm">
             Modify available seats and status. Click "Apply" to save updates and sync them automatically to the website.
           </p>
+        </div>
+
+        {/* One-tap Close / Reopen Admissions Control */}
+        <div className="flex items-center gap-3 shrink-0">
+          <span
+            className={`text-[11px] font-bold px-3 py-1 rounded-full border uppercase tracking-wider ${
+              admissionsOpen
+                ? "bg-emerald-950/40 border-emerald-800/60 text-emerald-400"
+                : "bg-rose-950/40 border-rose-800/60 text-rose-400"
+            }`}
+          >
+            {admissionsOpen ? "Open" : "Closed"}
+          </span>
+          <button
+            type="button"
+            onClick={handleToggleAdmissions}
+            disabled={isTogglingAdmissions}
+            className={`px-4 py-2.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all shadow-md cursor-pointer disabled:opacity-50 ${
+              admissionsOpen
+                ? "bg-rose-600 hover:bg-rose-500 text-white shadow-rose-500/10"
+                : "bg-emerald-500 hover:bg-emerald-400 text-slate-950 shadow-emerald-500/10"
+            }`}
+          >
+            {isTogglingAdmissions ? (
+              <RefreshCw className="w-4 h-4 animate-spin" />
+            ) : admissionsOpen ? (
+              <Lock className="w-4 h-4" />
+            ) : (
+              <Unlock className="w-4 h-4" />
+            )}
+            <span>{admissionsOpen ? "Close Admissions Completely" : "Reopen Admissions"}</span>
+          </button>
         </div>
       </div>
 
