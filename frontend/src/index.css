@@ -184,6 +184,12 @@
 }
 
 @layer base {
+  :root,
+  html,
+  body {
+    color-scheme: light;
+  }
+
   * {
     @apply border-border;
   }

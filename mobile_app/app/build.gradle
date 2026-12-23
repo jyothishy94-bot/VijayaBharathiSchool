@@ -4,7 +4,7 @@ android {
     namespace = "com.vijayabharathi.admin"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.vijayabharathi.admin"
+        applicationId "com.vijayabharathi.erp"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1

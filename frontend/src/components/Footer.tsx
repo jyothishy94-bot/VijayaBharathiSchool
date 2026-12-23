@@ -1,7 +1,8 @@
 import React from "react";
 import { Link } from "wouter";
-import { Facebook, Instagram, Youtube, MapPin, Phone, Mail } from "lucide-react";
+import { Facebook, Instagram, Youtube, MapPin, Phone, Mail, ExternalLink } from "lucide-react";
 import schoolLogo from "@assets/VBHS_IX-_D_2025-26_20260520_111509_1779255931201.jpg";
+import { CAMPUS_LOCATION } from "@/lib/campusLocation";
 
 export function Footer() {
   return (
@@ -54,11 +55,21 @@ export function Footer() {
             <ul className="space-y-4 text-primary-foreground/80">
               <li className="flex items-start gap-3">
                 <MapPin className="h-5 w-5 mt-1 shrink-0 text-accent" />
-                <span>
-                  Vijaya Bharathi School,<br />
-                  Madanapalle, Annamayya District,<br />
-                  Andhra Pradesh, India
-                </span>
+                <div className="space-y-1.5">
+                  <span className="block">
+                    {CAMPUS_LOCATION.name},<br />
+                    {CAMPUS_LOCATION.address}
+                  </span>
+                  <a
+                    href={CAMPUS_LOCATION.directionsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent hover:underline"
+                  >
+                    <span>View on Google Maps</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
               </li>
               <li className="flex items-center gap-3">
                 <Phone className="h-5 w-5 shrink-0 text-accent" />

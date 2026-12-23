@@ -215,7 +215,7 @@ const triggerStorageUpdate = (key: string) => {
 
 // --- API Helper Implementations ---
 
-const DEFAULT_CAPACITOR_ANDROID_API_BASE_URL = "https://vijayabharathischool-rkyr.vercel.app";
+const DEFAULT_CAPACITOR_ANDROID_API_BASE_URL = "https://vijayabharathierp.vercel.app";
 
 /**
  * Utility to resolve backend URL dynamically based on whether running in browser or native Capacitor APK
@@ -342,6 +342,17 @@ export async function getAdminAuthHeaders(): Promise<Record<string, string>> {
   const storedPassword = getStoredAdminPassword();
   if (storedPassword) {
     headers["X-Admin-Password"] = storedPassword;
+  }
+
+  if (typeof window !== "undefined" && typeof localStorage !== "undefined") {
+    try {
+      const erpToken = (localStorage.getItem("vbhs_erp_token") || "").trim();
+      if (erpToken) {
+        headers["X-ERP-Token"] = erpToken;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
   }
 
   return headers;

@@ -17,6 +17,8 @@
 
 
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
-        <item name="android:background">@drawable/splash</item>
+        <item name="android:background">@drawable/launch_screen</item>
+        <item name="windowSplashScreenBackground">@color/launch_cream_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/school_logo</item>
     </style>
 </resources>

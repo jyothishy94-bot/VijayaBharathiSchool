@@ -22,34 +22,61 @@ export function Navbar() {
   ];
 
   return (
-    <header className="sticky top-0 z-50 w-full bg-white border-b border-gray-100 shadow-sm">
-      <div className="container mx-auto px-4 md:px-6">
-        <div className="flex h-20 items-center justify-between">
-          <Link href="/" className="flex items-center gap-3">
-            <img
-              src={schoolLogo}
-              alt="Vijaya Bharathi School Logo"
-              className="h-14 w-14 object-contain rounded"
-              data-testid="img-navbar-logo"
-            />
-            <div className="flex flex-col">
-              <span className="font-serif font-bold text-xl text-primary leading-tight">
-                Vijaya Bharathi School
-              </span>
-              <span className="text-xs font-medium text-gray-500 uppercase tracking-widest hidden sm:block">
-                Madanapalle
-              </span>
-            </div>
-          </Link>
+    <header className="sticky top-0 z-50 w-full bg-white shadow-sm">
+      {/* Row 1: Top Brand Bar */}
+      <div className="border-b border-gray-100">
+        <div className="container mx-auto px-4 md:px-6">
+          <div className="flex h-16 sm:h-20 items-center justify-between gap-4">
+            <Link href="/" className="flex items-center gap-2.5 sm:gap-3 shrink-0 min-w-0">
+              <img
+                src={schoolLogo}
+                alt="Vijaya Bharathi School Logo"
+                className="h-11 w-11 sm:h-12 sm:w-12 object-contain rounded shrink-0"
+                data-testid="img-navbar-logo"
+              />
+              <div className="flex flex-col min-w-0">
+                <span className="font-serif font-bold text-base sm:text-xl md:text-2xl text-primary leading-tight whitespace-nowrap">
+                  Vijaya Bharathi School
+                </span>
+                <span className="text-[11px] sm:text-xs font-medium text-gray-500 uppercase tracking-widest hidden sm:block whitespace-nowrap">
+                  Madanapalle
+                </span>
+              </div>
+            </Link>
 
-          <nav className="hidden lg:flex items-center gap-1 xl:gap-2">
+            <div className="hidden lg:flex items-center shrink-0">
+              <Link href="/admissions">
+                <Button className="bg-accent hover:bg-accent/90 text-white font-semibold rounded-full px-6 whitespace-nowrap shadow-md hover:shadow-lg transition-all">
+                  Admissions Open
+                </Button>
+              </Link>
+            </div>
+
+            <button
+              className="lg:hidden p-2 text-gray-600 hover:text-primary shrink-0"
+              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+              aria-label="Toggle menu"
+            >
+              {mobileMenuOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Row 2: Page Navigation Bar (Desktop) */}
+      <div className="hidden lg:block bg-gray-50/70 border-b border-gray-100">
+        <div className="container mx-auto px-4 md:px-6">
+          <nav
+            className="flex items-center justify-between xl:justify-center gap-1 xl:gap-2 py-2"
+            aria-label="Primary navigation"
+          >
             {navLinks.map((link) => (
               <Link
                 key={link.path}
                 href={link.path}
-                className={`px-3 py-2 rounded-md text-sm font-medium transition-colors hover:text-primary hover:bg-primary/5 ${
+                className={`px-3 xl:px-4 py-1.5 rounded-md text-sm font-medium whitespace-nowrap transition-colors hover:text-primary hover:bg-primary/5 ${
                   location === link.path
-                    ? "text-primary bg-primary/5 font-semibold"
+                    ? "text-primary bg-primary/10 font-semibold"
                     : "text-gray-600"
                 }`}
               >
@@ -57,28 +84,12 @@ export function Navbar() {
               </Link>
             ))}
           </nav>
-
-          <div className="hidden lg:flex items-center">
-            <Link href="/admissions">
-              <Button className="bg-accent hover:bg-accent/90 text-white font-semibold rounded-full px-6 shadow-md hover:shadow-lg transition-all">
-                Admissions Open
-              </Button>
-            </Link>
-          </div>
-
-          <button
-            className="lg:hidden p-2 text-gray-600 hover:text-primary"
-            onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            aria-label="Toggle menu"
-          >
-            {mobileMenuOpen ? <X className="h-6 w-6" /> : <Menu className="h-6 w-6" />}
-          </button>
         </div>
       </div>
 
       {/* Mobile Menu */}
       {mobileMenuOpen && (
-        <div className="lg:hidden border-t border-gray-100 bg-white">
+        <div className="lg:hidden border-b border-gray-100 bg-white">
           <div className="container mx-auto px-4 py-4 flex flex-col space-y-2">
             {navLinks.map((link) => (
               <Link

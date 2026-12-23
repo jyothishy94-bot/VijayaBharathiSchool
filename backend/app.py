@@ -1,12 +1,21 @@
 import os
 import io
 import re
+import csv
 import hmac
 import json
 import uuid
+import time
+import base64
+import hashlib
+import zipfile
 import datetime
 import threading
-from flask import Flask, request, jsonify, send_file, make_response
+import urllib.request
+import urllib.error
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
+from flask import Flask, request, jsonify, send_file, make_response, g
 from flask_cors import CORS
 
 try:
@@ -35,7 +44,7 @@ app = Flask(__name__)
 
 # Configure CORS for live Vercel deployment, custom CORS_ORIGINS, and Capacitor Android WebView origins
 ALLOWED_CORS_ORIGINS = [
-    "https://vijayabharathischool-rkyr.vercel.app",
+    "https://vijayabharathierp.vercel.app",
     "https://localhost",
     "http://localhost",
     "capacitor://localhost",
@@ -59,7 +68,7 @@ for env_var in ("CORS_ORIGINS", "FRONTEND_URL", "VERCEL_URL"):
 CORS(
     app,
     resources={r"/*": {"origins": ALLOWED_CORS_ORIGINS}},
-    allow_headers=["Content-Type", "Authorization", "X-Admin-Password"],
+    allow_headers=["Content-Type", "Authorization", "X-Admin-Password", "X-ERP-Token"],
     methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
 )
 
@@ -115,7 +124,22 @@ file_lock = threading.RLock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 TMP_DATA_DIR = os.path.join("/tmp", "vbhs_data")
+AUDIT_LOGS_TMP_DIR = os.path.join(TMP_DATA_DIR, "audit_logs")
+DEFAULT_SCHOOL_PHONE = "+91 8571 223047"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
+
+# ==============================================================================
+# HARDCODED PRINCIPAL CREDENTIALS (Teachers are managed in Firestore: erp_teachers)
+# ==============================================================================
+HARDCODED_ERP_PRINCIPAL = {
+    "username": "principal",
+    "password": os.environ.get("ADMIN_PASSWORD") or "vbhs2026",
+    "name": "Principal Office",
+    "title": "Principal / Admin",
+    "role": "principal",
+    "assignedGrade": "",
+    "assignedSection": "",
+}
 
 VALID_CLASSES = [
     "LKG", "UKG",
@@ -671,6 +695,22 @@ def save_website_data(content):
         _write_text_safe("website_data.json", content)
 
 
+def _resolve_school_phone():
+    try:
+        raw = load_website_data()
+        if raw:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                contact = parsed.get("contact")
+                if isinstance(contact, dict) and str(contact.get("phone") or "").strip():
+                    return str(contact.get("phone")).strip()
+                if str(parsed.get("phone") or "").strip():
+                    return str(parsed.get("phone")).strip()
+    except Exception:
+        pass
+    return DEFAULT_SCHOOL_PHONE
+
+
 # --- Contact Messages Dataset ---
 
 def load_contact_messages():
@@ -960,6 +1000,10 @@ def delete_notice_record(notice_id):
 # --- Authentication Helpers ---
 
 def verify_auth_token():
+    erp_user = verify_erp_token()
+    if erp_user and erp_user.get("role") == "principal":
+        return True, erp_user
+
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header.split("Bearer ", 1)[1].strip()
@@ -988,6 +1032,150 @@ def verify_auth_token():
             return True, "admin-password-user"
 
     return False, "Missing or invalid authorization credentials"
+
+
+_AUDIT_SENSITIVE_KEY_RE = re.compile(
+    r"(password|token|secret|api_?key|base64|photourl|birthcertificateurl|aadhaarurl|transfercertificateurl)",
+    re.IGNORECASE,
+)
+
+
+def _actor_from_auth_result(result=None):
+    if isinstance(result, dict):
+        if result.get("role"):
+            return result
+        return {
+            "username": result.get("email") or result.get("uid") or "admin",
+            "name": result.get("name") or result.get("email") or "Website Admin",
+            "role": "principal",
+        }
+    return {"username": "principal", "name": "Principal / Admin", "role": "principal"}
+
+
+def _sanitize_audit_details(value, depth=0):
+    if depth > 4:
+        return "[truncated]"
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _AUDIT_SENSITIVE_KEY_RE.search(key_str):
+                continue
+            out[key_str] = _sanitize_audit_details(v, depth + 1)
+        return out
+    if isinstance(value, list):
+        if len(value) > 25:
+            return [_sanitize_audit_details(x, depth + 1) for x in value[:25]] + [
+                f"...({len(value) - 25} more)"
+            ]
+        return [_sanitize_audit_details(x, depth + 1) for x in value]
+    if isinstance(value, str):
+        if value.startswith("data:") and ";base64," in value[:80]:
+            return "[omitted data-url]"
+        if len(value) > 400:
+            return value[:400] + "..."
+        return value
+    return value
+
+
+def _append_audit_log_to_github(date_str, json_line):
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        return
+    repo = (
+        os.environ.get("GITHUB_REPO", "jyothishy94-bot/VijayaBharathiERP").strip()
+        or "jyothishy94-bot/VijayaBharathiERP"
+    )
+    branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
+    api_url = f"https://api.github.com/repos/{repo}/contents/audit_logs/{date_str}.jsonl"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "VijayaBharathiERP-AuditLogger/1.0",
+        "Content-Type": "application/json",
+    }
+
+    for attempt in range(2):
+        try:
+            existing_text = ""
+            sha = None
+            get_req = urllib.request.Request(f"{api_url}?ref={branch}", headers=headers, method="GET")
+            try:
+                with urllib.request.urlopen(get_req, timeout=3.5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    sha = payload.get("sha")
+                    raw_b64 = str(payload.get("content") or "").replace("\n", "")
+                    if raw_b64:
+                        existing_text = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as he:
+                if he.code != 404:
+                    return
+
+            if existing_text and not existing_text.endswith("\n"):
+                existing_text += "\n"
+            updated_text = f"{existing_text}{json_line}\n"
+            body = {
+                "message": "chore(logs): append audit log [skip ci]",
+                "content": base64.b64encode(updated_text.encode("utf-8")).decode("ascii"),
+                "branch": branch,
+            }
+            if sha:
+                body["sha"] = sha
+            put_req = urllib.request.Request(
+                api_url,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="PUT",
+            )
+            with urllib.request.urlopen(put_req, timeout=4.0):
+                return
+        except urllib.error.HTTPError as he:
+            if he.code == 409 and attempt == 0:
+                continue
+            return
+        except Exception:
+            return
+
+
+def _log_audit_event(action, actor=None, target="", details=None):
+    try:
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        now_ist = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+        date_str = now_ist.strftime("%Y-%m-%d")
+        actor_dict = actor if isinstance(actor, dict) else {}
+        entry = {
+            "id": f"log_{now_utc.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}",
+            "timestampUtc": now_utc.isoformat().replace("+00:00", "Z"),
+            "timestampIst": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+            "actorUsername": str(actor_dict.get("username") or "system"),
+            "actorName": str(actor_dict.get("name") or actor_dict.get("username") or "System"),
+            "actorRole": str(actor_dict.get("role") or "admin"),
+            "action": str(action or "").strip(),
+            "target": str(target or "").strip(),
+            "details": _sanitize_audit_details(details) if details is not None else {},
+        }
+
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            try:
+                db_client.collection("erp_audit_logs").document(entry["id"]).set(entry)
+            except Exception as e:
+                print(f"Warning: Firestore audit log failed: {e}")
+
+        json_line = json.dumps(entry, ensure_ascii=False)
+        with file_lock:
+            os.makedirs(TMP_DATA_DIR, exist_ok=True)
+            os.makedirs(AUDIT_LOGS_TMP_DIR, exist_ok=True)
+            for path in (
+                os.path.join(TMP_DATA_DIR, "audit_logs.jsonl"),
+                os.path.join(AUDIT_LOGS_TMP_DIR, f"{date_str}.jsonl"),
+            ):
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json_line + "\n")
+
+        _append_audit_log_to_github(date_str, json_line)
+    except Exception as e:
+        print(f"Warning: _log_audit_event failed: {e}")
 
 
 @app.route("/api/health", methods=["GET"])
@@ -1161,7 +1349,7 @@ def submit_admission():
 
 @app.route("/api/admin/update-seats", methods=["POST"])
 def update_seats():
-    is_authorized, _ = verify_auth_token()
+    is_authorized, auth_result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": "Unauthorized"}), 401
 
@@ -1194,6 +1382,12 @@ def update_seats():
 
     seats[class_name] = {"availableSeats": seats_count, "status": status}
     save_seats(seats)
+    _log_audit_event(
+        "SEAT_COUNT_UPDATE",
+        _actor_from_auth_result(auth_result),
+        target=class_name,
+        details={"availableSeats": seats_count, "status": status},
+    )
 
     return jsonify({
         "success": True,
@@ -1215,7 +1409,7 @@ def get_admissions():
 
 @app.route("/api/admin/update-admission-status", methods=["POST"])
 def update_admission_status_route():
-    is_authorized, _ = verify_auth_token()
+    is_authorized, auth_result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": "Unauthorized"}), 401
 
@@ -1230,13 +1424,19 @@ def update_admission_status_route():
     if err:
         return jsonify({"error": err}), 400
     if result:
+        _log_audit_event(
+            "ADMISSION_STATUS_UPDATE",
+            _actor_from_auth_result(auth_result),
+            target=str(admission_id),
+            details={"status": new_status},
+        )
         return jsonify({"success": True, "message": f"Updated admission {admission_id} to {new_status}."})
     return jsonify({"error": "Admission record not found"}), 404
 
 
 @app.route("/api/admin/delete-admission", methods=["POST"])
 def delete_admission_route():
-    is_authorized, _ = verify_auth_token()
+    is_authorized, auth_result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": "Unauthorized"}), 401
 
@@ -1247,6 +1447,11 @@ def delete_admission_route():
         return jsonify({"error": "Missing id"}), 400
 
     if delete_admission_record(admission_id):
+        _log_audit_event(
+            "ADMISSION_DELETE",
+            _actor_from_auth_result(auth_result),
+            target=str(admission_id),
+        )
         return jsonify({"success": True, "message": f"Deleted admission {admission_id}."})
     return jsonify({"error": "Admission record not found"}), 404
 
@@ -1399,6 +1604,15 @@ def chat_config():
             settings["GEMINI_API_KEY"] = str(new_api_key).strip()
             save_settings(settings)
 
+        _log_audit_event(
+            "CHAT_CONFIG_UPDATE",
+            _actor_from_auth_result(result),
+            target="chat-config",
+            details={
+                "updatedWebsiteData": new_website_data is not None,
+                "updatedApiKey": new_api_key is not None,
+            },
+        )
         return jsonify({"success": True, "message": "Chatbot configuration updated successfully."})
 
 
@@ -1555,8 +1769,28 @@ def delete_contact_message_route():
         return jsonify({"error": "Missing message id"}), 400
 
     if delete_contact_message_record(message_id):
+        _log_audit_event(
+            "MESSAGE_DELETE",
+            _actor_from_auth_result(result),
+            target=str(message_id),
+        )
         return jsonify({"success": True, "message": f"Deleted message {message_id}."})
     return jsonify({"error": "Message not found"}), 404
+
+
+@app.route("/api/site-config", methods=["GET"])
+def public_site_config():
+    settings = load_settings()
+    phone = _resolve_school_phone()
+    return _no_store_json({
+        "schoolPhone": phone,
+        "phone": phone,
+        "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+        "admissions_open": settings.get("admissions_open", True),
+        "admissions_closed_message": settings.get(
+            "admissions_closed_message", DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+        ),
+    })
 
 
 @app.route("/api/settings", methods=["GET", "PUT"])
@@ -1564,6 +1798,7 @@ def public_settings():
     if request.method == "GET":
         settings = load_settings()
         return _no_store_json({
+            "schoolPhone": _resolve_school_phone(),
             "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
             "admissions_open": settings.get("admissions_open", True),
             "admissions_closed_message": settings.get(
@@ -1571,7 +1806,7 @@ def public_settings():
             ),
         })
 
-    is_authorized, _ = verify_auth_token()
+    is_authorized, auth_result = verify_auth_token()
     if not is_authorized:
         return jsonify({"error": "Unauthorized"}), 401
 
@@ -1587,8 +1822,18 @@ def public_settings():
             settings["admissions_closed_message"] = msg or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
         save_settings(settings)
 
+    _log_audit_event(
+        "APP_SETTINGS_UPDATE",
+        _actor_from_auth_result(auth_result),
+        target="settings",
+        details={
+            "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+            "admissions_open": settings.get("admissions_open", True),
+        },
+    )
     return _no_store_json({
         "success": True,
+        "schoolPhone": _resolve_school_phone(),
         "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
         "admissions_open": settings.get("admissions_open", True),
         "admissions_closed_message": settings.get(
@@ -1625,9 +1870,19 @@ def admin_settings():
             settings["admissions_closed_message"] = msg or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
         save_settings(settings)
 
+    _log_audit_event(
+        "APP_SETTINGS_UPDATE",
+        _actor_from_auth_result(result),
+        target="admin/settings",
+        details={
+            "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
+            "admissions_open": settings.get("admissions_open", True),
+        },
+    )
     return _no_store_json({
         "success": True,
         "message": "App settings updated successfully.",
+        "schoolPhone": _resolve_school_phone(),
         "approvePublicGalleryPosts": settings.get("approvePublicGalleryPosts", True),
         "admissions_open": settings.get("admissions_open", True),
         "admissions_closed_message": settings.get(
@@ -1643,7 +1898,7 @@ def iit_seats_settings():
         return _no_store_json(settings.get("iit_seats", DEFAULT_IIT_SEATS))
 
     elif request.method == "PUT":
-        is_authorized, _ = verify_auth_token()
+        is_authorized, auth_result = verify_auth_token()
         if not is_authorized:
             return jsonify({"error": "Unauthorized"}), 401
 
@@ -1670,12 +1925,112 @@ def iit_seats_settings():
                     return jsonify({"error": "Invalid allocated value"}), 400
 
             save_settings(settings)
+            _log_audit_event(
+                "IIT_SEAT_COUNT_UPDATE",
+                _actor_from_auth_result(auth_result),
+                target=str(class_name),
+                details={"total": class_iit["total"], "allocated": class_iit["allocated"]},
+            )
             return jsonify({
                 "success": True,
                 "className": class_name,
                 "total": class_iit["total"],
                 "allocated": class_iit["allocated"],
             })
+
+
+def _normalize_gallery_memory(raw_memory):
+    item = dict(raw_memory or {})
+    mem_id = str(item.get("id") or "")
+    name = str(item.get("name") or item.get("fullName") or item.get("authorName") or "").strip()
+    relationship = str(
+        item.get("relationship")
+        or item.get("relationshipOrBatch")
+        or item.get("role")
+        or item.get("relation")
+        or item.get("batch")
+        or ""
+    ).strip()
+    text = str(
+        item.get("text")
+        or item.get("memoryProse")
+        or item.get("caption")
+        or item.get("message")
+        or ""
+    ).strip()
+    title = str(item.get("title") or "").strip()
+    image = str(item.get("image") or item.get("photoUrl") or item.get("imageUrl") or "").strip()
+    status = str(item.get("status") or "pending").strip().lower()
+    created_at = str(item.get("submissionDate") or item.get("createdAt") or "").strip()
+
+    normalized = dict(item)
+    normalized.update({
+        "id": mem_id,
+        "name": name,
+        "fullName": name,
+        "authorName": name,
+        "relationship": relationship,
+        "relationshipOrBatch": relationship,
+        "role": relationship,
+        "text": text,
+        "memoryProse": text,
+        "caption": text,
+        "image": image,
+        "photoUrl": image,
+        "imageUrl": image,
+        "status": status,
+        "submissionDate": created_at,
+        "createdAt": created_at,
+    })
+    if title:
+        normalized["title"] = title
+    return normalized
+
+
+def _memory_sort_key(memory):
+    ts = str(memory.get("submissionDate") or memory.get("createdAt") or "").strip()
+    if ts:
+        return (1, ts, str(memory.get("id") or ""))
+    return (0, "", str(memory.get("id") or ""))
+
+
+def _handle_update_memory_status(memory_id, raw_status, actor=None):
+    new_status = str(raw_status or "").strip().lower()
+    if new_status not in ("pending", "approved", "declined", "rejected"):
+        return _no_store_json(
+            {"error": "Status must be one of: pending, approved, declined, rejected"},
+            400,
+        )
+
+    if update_gallery_memory_status_record(memory_id, new_status):
+        _log_audit_event(
+            "GALLERY_STATUS_UPDATE",
+            actor,
+            target=str(memory_id),
+            details={"status": new_status},
+        )
+        return _no_store_json({
+            "success": True,
+            "id": memory_id,
+            "status": new_status,
+            "message": f"Memory {memory_id} updated to {new_status}.",
+        })
+    return _no_store_json({"error": "Memory not found"}, 404)
+
+
+def _handle_delete_memory(memory_id, actor=None):
+    if delete_gallery_memory_record(memory_id):
+        _log_audit_event(
+            "GALLERY_DELETE",
+            actor,
+            target=str(memory_id),
+        )
+        return _no_store_json({
+            "success": True,
+            "id": memory_id,
+            "message": f"Memory {memory_id} deleted.",
+        })
+    return _no_store_json({"error": "Memory not found"}, 404)
 
 
 @app.route("/api/submit-memory", methods=["POST"])
@@ -1687,26 +2042,46 @@ def submit_memory_legacy():
 def post_memory():
     try:
         data = request.json or {}
-        name = data.get("name") or data.get("fullName")
-        text = data.get("text") or data.get("memoryProse")
+        name = (data.get("name") or data.get("fullName") or data.get("authorName") or "").strip()
+        text = (
+            data.get("text")
+            or data.get("memoryProse")
+            or data.get("caption")
+            or data.get("message")
+            or ""
+        ).strip()
 
         if not name or not text:
             return jsonify({"error": "Name/fullName and text/memoryProse are required"}), 400
 
+        relationship = (
+            data.get("relationship")
+            or data.get("relationshipOrBatch")
+            or data.get("role")
+            or data.get("relation")
+            or data.get("batch")
+            or ""
+        ).strip()
+        image = (data.get("image") or data.get("photoUrl") or data.get("imageUrl") or "").strip()
         now_local = datetime.datetime.now()
+        now_iso = now_local.isoformat()
         new_memory = {
             "id": data.get("id") or f"mem_{int(now_local.timestamp() * 1000)}",
             "name": name,
             "fullName": name,
-            "relationship": data.get("relationship") or data.get("relationshipOrBatch") or "",
-            "relationshipOrBatch": data.get("relationshipOrBatch") or data.get("relationship") or "",
+            "relationship": relationship,
+            "relationshipOrBatch": relationship,
             "text": text,
             "memoryProse": text,
-            "image": data.get("image") or data.get("photoUrl") or "",
-            "photoUrl": data.get("photoUrl") or data.get("image") or "",
-            "status": data.get("status") or "pending",
-            "submissionDate": now_local.isoformat(),
+            "image": image,
+            "photoUrl": image,
+            "status": str(data.get("status") or "pending").strip().lower(),
+            "submissionDate": now_iso,
+            "createdAt": now_iso,
         }
+        title = str(data.get("title") or "").strip()
+        if title:
+            new_memory["title"] = title
         add_gallery_memory_record(new_memory)
 
         return jsonify({"success": True, "message": "Memory submitted successfully.", "memory": new_memory})
@@ -1714,61 +2089,115 @@ def post_memory():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route("/api/memories", methods=["GET"])
+@app.route("/api/admin/gallery-memories", methods=["GET"])
+def get_all_memories():
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
+
+    try:
+        memories = [_normalize_gallery_memory(m) for m in load_gallery_memories()]
+        memories.sort(key=_memory_sort_key, reverse=True)
+        return _no_store_json(memories)
+    except Exception as e:
+        return _no_store_json({"error": str(e)}, 500)
+
+
 @app.route("/api/memories/pending", methods=["GET"])
 def get_pending_memories():
     is_authorized, result = verify_auth_token()
     if not is_authorized:
-        return jsonify({"error": f"Unauthorized: {result}"}), 401
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
 
     try:
-        memories = load_gallery_memories()
+        memories = [_normalize_gallery_memory(m) for m in load_gallery_memories()]
         pending = [m for m in memories if m.get("status", "").lower() == "pending"]
-        return jsonify(pending)
+        pending.sort(key=_memory_sort_key, reverse=True)
+        return _no_store_json(pending)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return _no_store_json({"error": str(e)}, 500)
 
 
 @app.route("/api/memories/approved", methods=["GET"])
 def get_approved_memories():
     try:
-        memories = load_gallery_memories()
+        memories = [_normalize_gallery_memory(m) for m in load_gallery_memories()]
         approved = [m for m in memories if m.get("status", "").lower() == "approved"]
-        return jsonify(approved)
+        approved.sort(key=_memory_sort_key, reverse=True)
+        return _no_store_json(approved)
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return _no_store_json({"error": str(e)}, 500)
 
 
 @app.route("/api/memories/<string:memory_id>", methods=["PUT"])
 def update_memory_status(memory_id):
     is_authorized, result = verify_auth_token()
     if not is_authorized:
-        return jsonify({"error": f"Unauthorized: {result}"}), 401
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
 
     try:
         data = request.json or {}
-        new_status = data.get("status")
-        if not new_status:
-            return jsonify({"error": "Status is required"}), 400
-
-        if update_gallery_memory_status_record(memory_id, new_status):
-            return jsonify({"success": True, "message": f"Memory {memory_id} updated to {new_status}."})
-        return jsonify({"error": "Memory not found"}), 404
+        if not data.get("status"):
+            return _no_store_json({"error": "Status is required"}, 400)
+        return _handle_update_memory_status(memory_id, data.get("status"), _actor_from_auth_result(result))
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return _no_store_json({"error": str(e)}, 500)
+
+
+@app.route("/api/admin/gallery-memories/status", methods=["POST"])
+def admin_update_gallery_memory_status():
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
+
+    try:
+        data = request.json or {}
+        memory_id = str(data.get("id") or "").strip()
+        if not memory_id or not data.get("status"):
+            return _no_store_json({"error": "Both id and status are required"}, 400)
+        return _handle_update_memory_status(memory_id, data.get("status"), _actor_from_auth_result(result))
+    except Exception as e:
+        return _no_store_json({"error": str(e)}, 500)
 
 
 @app.route("/api/memories/<string:memory_id>", methods=["DELETE"])
+@app.route("/api/admin/gallery-memories/<string:memory_id>", methods=["DELETE"])
 def delete_memory(memory_id):
     is_authorized, result = verify_auth_token()
     if not is_authorized:
-        return jsonify({"error": f"Unauthorized: {result}"}), 401
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
 
     try:
-        if delete_gallery_memory_record(memory_id):
-            return jsonify({"success": True, "message": f"Memory {memory_id} deleted."})
-        return jsonify({"error": "Memory not found"}), 404
+        return _handle_delete_memory(memory_id, _actor_from_auth_result(result))
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        return _no_store_json({"error": str(e)}, 500)
+
+
+@app.route("/api/admin/gallery-memories/delete", methods=["POST"])
+def admin_delete_gallery_memory():
+    is_authorized, result = verify_auth_token()
+    if not is_authorized:
+        return _no_store_json({"error": f"Unauthorized: {result}"}, 401)
+
+    try:
+        data = request.json or {}
+        memory_id = str(data.get("id") or "").strip()
+        if not memory_id:
+            return _no_store_json({"error": "Memory id is required"}, 400)
+        return _handle_delete_memory(memory_id, _actor_from_auth_result(result))
+    except Exception as e:
+        return _no_store_json({"error": str(e)}, 500)
+
+
+def _verify_notice_staff_auth():
+    is_authorized, auth_result = verify_auth_token()
+    if is_authorized:
+        return True, _actor_from_auth_result(auth_result)
+    erp_user = verify_erp_token()
+    if erp_user and erp_user.get("role") in ("principal", "teacher"):
+        return True, erp_user
+    return False, None
 
 
 @app.route("/api/notices", methods=["GET", "POST"])
@@ -1777,8 +2206,16 @@ def notices_collection():
         notices = load_notices()
         return _no_store_json(notices)
 
-    is_authorized, _ = verify_auth_token()
-    if not is_authorized:
+    ok, actor = _verify_notice_staff_auth()
+    if not ok:
+        if getattr(g, "_erp_deactivated", False):
+            return _no_store_json(
+                {
+                    "error": "Your teacher account has been deactivated by the Principal.",
+                    "code": "ACCOUNT_DEACTIVATED",
+                },
+                status=403,
+            )
         return jsonify({"error": "Unauthorized"}), 401
 
     data = request.json or {}
@@ -1805,13 +2242,27 @@ def notices_collection():
         "createdAt": now_utc.isoformat().replace("+00:00", "Z"),
     }
     saved = add_notice_record(new_notice)
+    _log_audit_event(
+        "NOTICE_CREATE",
+        actor,
+        target=str((saved or {}).get("id") or new_notice["id"]),
+        details={"category": category, "title": title, "date": date_val},
+    )
     return _no_store_json({"success": True, "notice": saved}, 201)
 
 
 @app.route("/api/notices/<string:notice_id>", methods=["PUT", "DELETE"])
 def notice_item(notice_id):
-    is_authorized, _ = verify_auth_token()
-    if not is_authorized:
+    ok, actor = _verify_notice_staff_auth()
+    if not ok:
+        if getattr(g, "_erp_deactivated", False):
+            return _no_store_json(
+                {
+                    "error": "Your teacher account has been deactivated by the Principal.",
+                    "code": "ACCOUNT_DEACTIVATED",
+                },
+                status=403,
+            )
         return jsonify({"error": "Unauthorized"}), 401
 
     if request.method == "PUT":
@@ -1838,18 +2289,3842 @@ def notice_item(notice_id):
         updated = update_notice_record(notice_id, updates)
         if not updated:
             return jsonify({"error": "Notice not found"}), 404
+        _log_audit_event(
+            "NOTICE_UPDATE",
+            actor,
+            target=str(notice_id),
+            details=updates,
+        )
         return _no_store_json({"success": True, "notice": updated})
 
     if delete_notice_record(notice_id):
+        _log_audit_event("NOTICE_DELETE", actor, target=str(notice_id))
         return _no_store_json({"success": True, "message": f"Deleted notice {notice_id}."})
     return jsonify({"error": "Notice not found"}), 404
 
 
+# --- ERP Phase 1: Collections (erp_users, erp_students), Auth & Routes ---
+
+ERP_USERS_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_users.json")
+ERP_TEACHERS_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_teachers.json")
+ERP_STUDENTS_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_students.json")
+ERP_ATTENDANCE_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_attendance.json")
+ERP_FEES_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_fees.json")
+ERP_EXAMS_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_exams.json")
+ERP_DRAFTS_TMP_FILE = os.path.join(TMP_DATA_DIR, "erp_drafts.json")
+ERP_GRADE_ORDER = {grade: idx for idx, grade in enumerate(VALID_CLASSES)}
+ERP_CLASS_ALIASES = {grade.lower(): grade for grade in VALID_CLASSES}
+for _idx in range(1, 11):
+    _suffix = "st" if _idx == 1 else ("nd" if _idx == 2 else ("rd" if _idx == 3 else "th"))
+    ERP_CLASS_ALIASES[str(_idx)] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"{_idx}{_suffix}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"class{_idx}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"class {_idx}{_suffix}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"class{_idx}{_suffix}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"{_idx}{_suffix} class"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"grade {_idx}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"grade{_idx}"] = f"Class {_idx}"
+    ERP_CLASS_ALIASES[f"grade {_idx}{_suffix}"] = f"Class {_idx}"
+
+
+def _normalize_dob(dob_str):
+    val = str(dob_str or "").strip()
+    if not val:
+        return ""
+    if "T" in val and re.match(r"^\d{4}-\d{2}-\d{2}T", val):
+        val = val.split("T", 1)[0].strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d-%m-%Y", "%m-%d-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(val, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
+
+
+def _normalize_adm(val):
+    return re.sub(r"[_\s]+", "-", str(val or "").strip().upper())
+
+
+def _normalize_admission_no_token(raw_adm):
+    return re.sub(r"[-_\s]+", "", str(raw_adm or "").strip().upper())
+
+
+def _find_student_by_admission_no(students, raw_adm):
+    exact_adm = str(raw_adm or "").strip().upper()
+    dashed_adm = _normalize_adm(raw_adm)
+    norm_token = _normalize_admission_no_token(raw_adm)
+    if not norm_token:
+        return None
+    exact_match = next(
+        (s for s in students if str(s.get("admissionNo") or "").strip().upper() == exact_adm),
+        None,
+    )
+    if exact_match:
+        return exact_match
+    dashed_match = next(
+        (s for s in students if _normalize_adm(s.get("admissionNo")) == dashed_adm),
+        None,
+    )
+    if dashed_match:
+        return dashed_match
+    return next(
+        (s for s in students if _normalize_admission_no_token(s.get("admissionNo")) == norm_token),
+        None,
+    )
+
+
+def _normalize_erp_grade(raw_grade):
+    cleaned = str(raw_grade or "").strip()
+    if not cleaned:
+        return ""
+    return ERP_CLASS_ALIASES.get(cleaned.lower(), cleaned if cleaned in VALID_CLASSES else "")
+
+
+def _normalize_erp_section(raw_section):
+    cleaned = re.sub(r"^SECTION\s*", "", str(raw_section or "").strip().upper())
+    sec = re.sub(r"[^A-Z]", "", cleaned)
+    if sec and sec[0] in ("A", "B", "C", "D"):
+        return sec[0]
+    return sec[0] if sec else "A"
+
+
+IIT_ELIGIBLE_GRADES = ("Class 6", "Class 7", "Class 8", "Class 9")
+
+
+def is_iit_eligible(grade, section):
+    norm_grade = _normalize_erp_grade(grade) or str(grade or "").strip()
+    norm_section = _normalize_erp_section(section)
+    return (norm_grade in IIT_ELIGIBLE_GRADES) and (norm_section == "D")
+
+
+def _normalize_student_record(stu):
+    if not isinstance(stu, dict):
+        return stu
+    out = dict(stu)
+    out["stream"] = "IIT" if is_iit_eligible(out.get("grade"), out.get("section")) else ""
+    return out
+
+
+def _safe_student_doc_id(admission_no):
+    cleaned = str(admission_no or "").strip().upper().replace("/", "-")
+    sanitized = re.sub(r"[^A-Za-z0-9_.-]+", "_", cleaned).strip("_-")
+    return sanitized or uuid.uuid4().hex
+
+
+def _hash_erp_password(password, salt=None):
+    salt_val = salt or uuid.uuid4().hex[:16]
+    digest = hashlib.sha256(f"{salt_val}:{password}".encode("utf-8")).hexdigest()
+    return f"{salt_val}${digest}"
+
+
+def _verify_erp_password(password, stored_hash):
+    if not stored_hash or "$" not in stored_hash:
+        return False
+    salt_val, expected_digest = stored_hash.split("$", 1)
+    actual_digest = hashlib.sha256(f"{salt_val}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(actual_digest, expected_digest)
+
+
+def _read_erp_tmp_json(filepath, default_value):
+    if os.path.exists(filepath):
+        try:
+            with open(filepath, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, list) else default_value
+        except Exception:
+            return default_value
+    return default_value
+
+
+def _write_erp_tmp_json(filepath, records):
+    os.makedirs(os.path.dirname(filepath), exist_ok=True)
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(records, f, indent=2)
+
+
+def _safe_erp_doc_id(raw_id):
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw_id or "").strip())
+    return cleaned.strip("_") or uuid.uuid4().hex
+
+
+def _get_active_firestore_db(force_refresh=False):
+    global firestore_db
+    if firestore_db is not None and not force_refresh:
+        return firestore_db
+    if firebase_app is not None:
+        try:
+            if (
+                os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON")
+                or os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+                or firebase_app.project_id
+            ):
+                firestore_db = firestore.client(app=firebase_app)
+                return firestore_db
+        except Exception as e:
+            print(f"Warning: Firestore client init failed: {e}")
+    return None
+
+
+def _load_erp_collection(collection_name, tmp_filepath):
+    with file_lock:
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            last_err = None
+            for attempt in range(2):
+                try:
+                    client = db_client if attempt == 0 else _get_active_firestore_db(force_refresh=True)
+                    items = []
+                    for doc_snap in client.collection(collection_name).stream():
+                        item = doc_snap.to_dict() or {}
+                        item.setdefault("id", doc_snap.id)
+                        items.append(item)
+                    return items
+                except Exception as e:
+                    last_err = e
+                    print(f"Warning: Firestore load {collection_name} attempt {attempt + 1} failed: {e}")
+            raise RuntimeError(f"Failed to load {collection_name} from Cloud Firestore: {last_err}")
+        return _read_erp_tmp_json(tmp_filepath, [])
+
+
+def _save_erp_doc(collection_name, tmp_filepath, doc_id, record):
+    safe_id = _safe_erp_doc_id(doc_id)
+    payload = dict(record)
+    payload["id"] = safe_id
+    with file_lock:
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            last_err = None
+            for attempt in range(2):
+                try:
+                    client = db_client if attempt == 0 else _get_active_firestore_db(force_refresh=True)
+                    client.collection(collection_name).document(safe_id).set(payload)
+                    return payload
+                except Exception as e:
+                    last_err = e
+                    print(f"Warning: Firestore save {collection_name}/{safe_id} attempt {attempt + 1} failed: {e}")
+            raise RuntimeError(f"Failed to save {collection_name}/{safe_id} to Cloud Firestore: {last_err}")
+
+        records = _read_erp_tmp_json(tmp_filepath, [])
+        if collection_name in ("erp_users", "erp_teachers"):
+            key_field = "username"
+        elif collection_name == "erp_students":
+            key_field = "admissionNo"
+        else:
+            key_field = "id"
+        idx = next(
+            (
+                i for i, item in enumerate(records)
+                if item.get("id") == safe_id
+                or item.get("id") == doc_id
+                or item.get(key_field) == doc_id
+            ),
+            None,
+        )
+        if idx is not None:
+            records[idx] = payload
+        else:
+            records.append(payload)
+        _write_erp_tmp_json(tmp_filepath, records)
+        return payload
+
+
+def _delete_erp_doc(collection_name, tmp_filepath, doc_id):
+    safe_id = _safe_erp_doc_id(doc_id)
+    with file_lock:
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            last_err = None
+            for attempt in range(2):
+                try:
+                    client = db_client if attempt == 0 else _get_active_firestore_db(force_refresh=True)
+                    col_ref = client.collection(collection_name)
+                    deleted = False
+                    for candidate_id in (safe_id, str(doc_id or "").strip()):
+                        if not candidate_id or "/" in candidate_id:
+                            continue
+                        doc_ref = col_ref.document(candidate_id)
+                        if doc_ref.get().exists:
+                            doc_ref.delete()
+                            deleted = True
+                    return deleted
+                except Exception as e:
+                    last_err = e
+                    print(f"Warning: Firestore delete {collection_name}/{safe_id} attempt {attempt + 1} failed: {e}")
+            raise RuntimeError(f"Failed to delete {collection_name}/{safe_id} from Cloud Firestore: {last_err}")
+
+        records = _read_erp_tmp_json(tmp_filepath, [])
+        remaining = [
+            r for r in records
+            if r.get("id") not in (safe_id, doc_id)
+            and r.get("admissionNo") != doc_id
+            and r.get("username") != doc_id
+        ]
+        if len(remaining) < len(records):
+            _write_erp_tmp_json(tmp_filepath, remaining)
+            return True
+        return False
+
+
+def _batch_save_erp_docs(collection_name, tmp_filepath, records_by_id):
+    if not records_by_id:
+        return
+    normalized_map = {}
+    for doc_id, rec in records_by_id.items():
+        safe_id = _safe_erp_doc_id(doc_id)
+        item = dict(rec)
+        item["id"] = safe_id
+        normalized_map[safe_id] = item
+
+    with file_lock:
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            last_err = None
+            for attempt in range(2):
+                try:
+                    client = db_client if attempt == 0 else _get_active_firestore_db(force_refresh=True)
+                    col_ref = client.collection(collection_name)
+                    items = list(normalized_map.items())
+                    for i in range(0, len(items), 400):
+                        batch = client.batch()
+                        for safe_id, rec in items[i : i + 400]:
+                            batch.set(col_ref.document(safe_id), rec)
+                        batch.commit()
+                    return
+                except Exception as e:
+                    last_err = e
+                    print(f"Warning: Firestore batch save {collection_name} attempt {attempt + 1} failed: {e}")
+            raise RuntimeError(f"Failed to batch save {collection_name} to Cloud Firestore: {last_err}")
+
+        existing = _read_erp_tmp_json(tmp_filepath, [])
+        merged = {
+            _safe_erp_doc_id(item.get("id") or item.get("admissionNo") or item.get("username")): item
+            for item in existing
+        }
+        merged.update(normalized_map)
+        _write_erp_tmp_json(tmp_filepath, list(merged.values()))
+
+
+_erp_seeded_done = False
+
+
+def _ensure_erp_seeded():
+    global _erp_seeded_done
+    _erp_seeded_done = True
+
+
+def _sort_erp_students(students):
+    def _sort_key(stu):
+        grade_rank = ERP_GRADE_ORDER.get(stu.get("grade", ""), 999)
+        section = str(stu.get("section") or "A")
+        raw_roll = str(stu.get("rollNo") or "").strip()
+        roll_tuple = (0, int(raw_roll)) if raw_roll.isdigit() else (1, raw_roll)
+        return (grade_rank, section, roll_tuple, str(stu.get("studentName") or "").lower())
+
+    return sorted(students, key=_sort_key)
+
+
+def _next_admission_no(existing_students):
+    max_num = 2600
+    for stu in existing_students:
+        adm = str(stu.get("admissionNo") or "")
+        match = re.match(r"^VBHS-(\d+)$", adm.strip().upper())
+        if match:
+            max_num = max(max_num, int(match.group(1)))
+    return f"VBHS-{max_num + 1}"
+
+
+def _next_roll_no(existing_students, grade, section):
+    max_roll = 0
+    for stu in existing_students:
+        if stu.get("grade") == grade and str(stu.get("section") or "A").upper() == section:
+            raw_roll = str(stu.get("rollNo") or "").strip()
+            if raw_roll.isdigit():
+                max_roll = max(max_roll, int(raw_roll))
+    return f"{max_roll + 1:02d}"
+
+
+def _get_erp_secret():
+    raw_secret = (
+        os.environ.get("ERP_SECRET", "").strip()
+        or ADMIN_PASSWORD
+        or os.environ.get("ADMIN_PASSWORD", "").strip()
+        or "vijayabharathi-erp-2026-secret"
+    )
+    return hashlib.sha256(raw_secret.encode("utf-8")).digest()
+
+
+def _b64url_encode(data_bytes):
+    return base64.urlsafe_b64encode(data_bytes).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(data_str):
+    padding = "=" * (-len(data_str) % 4)
+    return base64.urlsafe_b64decode((data_str + padding).encode("ascii"))
+
+
+def _sign_erp_token(user_payload):
+    body = {
+        "username": user_payload.get("username", ""),
+        "role": user_payload.get("role", ""),
+        "name": user_payload.get("name", ""),
+        "title": user_payload.get("title", ""),
+        "assignedGrade": user_payload.get("assignedGrade", ""),
+        "assignedSection": user_payload.get("assignedSection", ""),
+        "admissionNo": user_payload.get("admissionNo", ""),
+        "exp": int(time.time()) + 7 * 24 * 60 * 60,
+    }
+    encoded = _b64url_encode(json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    sig = hmac.new(_get_erp_secret(), encoded.encode("ascii"), hashlib.sha256).digest()
+    return f"{encoded}.{_b64url_encode(sig)}"
+
+
+def _decode_erp_token_raw():
+    token = (request.headers.get("X-ERP-Token") or "").strip()
+    if not token:
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        if auth_header.startswith("Bearer erp."):
+            token = auth_header[len("Bearer erp.") :].strip()
+        elif auth_header.startswith("Bearer "):
+            candidate = auth_header[len("Bearer ") :].strip()
+            if "." in candidate and candidate.count(".") == 1:
+                token = candidate
+    elif token.startswith("erp."):
+        token = token[len("erp.") :]
+
+    if not token or "." not in token:
+        return None
+    try:
+        encoded, sig_b64 = token.split(".", 1)
+        expected_sig = hmac.new(_get_erp_secret(), encoded.encode("ascii"), hashlib.sha256).digest()
+        provided_sig = _b64url_decode(sig_b64)
+        if not hmac.compare_digest(expected_sig, provided_sig):
+            return None
+        payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
+        if int(payload.get("exp", 0)) < int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
+def verify_erp_token():
+    try:
+        g._erp_deactivated = False
+    except RuntimeError:
+        pass
+    payload = _decode_erp_token_raw()
+    if not payload:
+        return None
+    role = payload.get("role", "")
+    if role == "teacher":
+        teacher_rec = _get_teacher(payload.get("username", ""))
+        if not teacher_rec or str(teacher_rec.get("status") or "Active").strip().lower() != "active":
+            try:
+                g._erp_deactivated = True
+            except RuntimeError:
+                pass
+            return None
+        live_grade = _parse_teacher_grade_scope(teacher_rec.get("assignedGrade"))
+        live_section = _parse_teacher_section_scope(teacher_rec.get("assignedSection"))
+        return {
+            "username": str(teacher_rec.get("username") or payload.get("username", "")),
+            "role": "teacher",
+            "name": str(teacher_rec.get("name") or payload.get("name", "")),
+            "title": str(teacher_rec.get("title") or payload.get("title", "")),
+            "assignedGrade": live_grade,
+            "assignedSection": live_section,
+            "admissionNo": "",
+        }
+    return {
+        "username": payload.get("username", ""),
+        "role": role,
+        "name": payload.get("name", ""),
+        "title": payload.get("title", ""),
+        "assignedGrade": payload.get("assignedGrade", ""),
+        "assignedSection": payload.get("assignedSection", ""),
+        "admissionNo": payload.get("admissionNo", ""),
+    }
+
+
+@app.before_request
+def _check_erp_teacher_active_hook():
+    if request.method == "OPTIONS":
+        return None
+    path = request.path or ""
+    if path.startswith("/api/erp/") and path not in ("/api/erp/login", "/api/erp/logout"):
+        verify_erp_token()
+        if getattr(g, "_erp_deactivated", False):
+            return _no_store_json(
+                {
+                    "error": "Your teacher account has been deactivated by the Principal.",
+                    "code": "ACCOUNT_DEACTIVATED",
+                },
+                status=403,
+            )
+    return None
+
+
+def _check_teacher_class_access(user, grade, section):
+    if user.get("role") != "teacher":
+        return None
+    t_grade = str(user.get("assignedGrade") or "").strip()
+    t_section = str(user.get("assignedSection") or "").strip().upper()
+    if not t_grade or not t_section:
+        return ({"error": "No class/section scope assigned to this teacher account. Contact Principal."}, 403)
+    grade_ok = (t_grade.upper() == "ALL") or (str(grade or "").strip() == t_grade)
+    section_ok = (t_section == "ALL") or (str(section or "").strip().upper() == t_section)
+    if not (grade_ok and section_ok):
+        scope_label = f"{'All Classes' if t_grade.upper() == 'ALL' else t_grade} - {'All Sections' if t_section == 'ALL' else 'Section ' + t_section}"
+        return ({"error": f"Access denied. Your account is limited to {scope_label}."}, 403)
+    return None
+
+
+def _parse_required_teacher_section(raw_section):
+    cleaned = re.sub(r"^SECTION\s*", "", str(raw_section or "").strip().upper())
+    sec = re.sub(r"[^A-Z]", "", cleaned)
+    if sec and sec[0] in ("A", "B", "C", "D"):
+        return sec[0]
+    return ""
+
+
+def _parse_teacher_grade_scope(raw_grade):
+    cleaned = str(raw_grade or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.upper() in ("ALL", "ALL CLASSES"):
+        return "ALL"
+    return _normalize_erp_grade(cleaned)
+
+
+def _parse_teacher_section_scope(raw_section):
+    cleaned = str(raw_section or "").strip().upper()
+    if not cleaned:
+        return ""
+    if cleaned in ("ALL", "ALL SECTIONS"):
+        return "ALL"
+    return _parse_required_teacher_section(cleaned)
+
+
+def _resolve_grade_section_for_user(user, raw_grade, raw_section, default_grade="Class 9", default_section="A"):
+    if user.get("role") == "teacher":
+        t_grade = str(user.get("assignedGrade") or "").strip()
+        t_section = str(user.get("assignedSection") or "").strip().upper()
+        has_g = raw_grade is not None and str(raw_grade).strip() != ""
+        has_s = raw_section is not None and str(raw_section).strip() != ""
+        if has_g:
+            grade = _normalize_erp_grade(raw_grade) or str(raw_grade).strip()
+        else:
+            grade = default_grade if t_grade.upper() == "ALL" else t_grade
+        if has_s:
+            section = _normalize_erp_section(raw_section)
+        else:
+            section = default_section if t_section == "ALL" else t_section
+        access_err = _check_teacher_class_access(user, grade, section)
+        return grade, section, access_err
+    grade = _normalize_erp_grade(raw_grade or default_grade)
+    section = _normalize_erp_section(raw_section or default_section)
+    return grade, section, None
+
+
+def _verify_student_class_scope(user, student, grade, section):
+    access_err = _check_teacher_class_access(user, grade, section)
+    if access_err:
+        return access_err
+    stu_grade = _normalize_erp_grade(student.get("grade")) or str(student.get("grade") or "").strip()
+    stu_section = _normalize_erp_section(student.get("section") or "A")
+    stu_access_err = _check_teacher_class_access(user, stu_grade, stu_section)
+    if stu_access_err:
+        return stu_access_err
+    if stu_grade != grade or stu_section != section:
+        adm = str(student.get("admissionNo") or "").strip().upper()
+        status = 403 if user.get("role") == "teacher" else 400
+        return ({"error": f"Student {adm} belongs to {stu_grade} - Section {stu_section}, not {grade} - Section {section}."}, status)
+    return None
+
+
+def _get_teacher(username):
+    clean_username = str(username or "").strip().lower()
+    if not clean_username:
+        return None
+    doc_id = _safe_erp_doc_id(clean_username)
+    db_client = _get_active_firestore_db()
+    if db_client is not None:
+        try:
+            snap = db_client.collection("erp_teachers").document(doc_id).get()
+            if snap.exists:
+                item = snap.to_dict() or {}
+                item.setdefault("id", snap.id)
+                return item
+        except Exception:
+            pass
+    try:
+        teachers = _get_all_teachers()
+        return next(
+            (t for t in teachers if str(t.get("username") or "").strip().lower() == clean_username),
+            None,
+        )
+    except Exception:
+        return None
+
+
+def _draft_doc_id(username, module, scope_key):
+    return _safe_erp_doc_id(f"{str(username or '').strip().lower()}__{module}__{scope_key}")
+
+
+def _clear_erp_draft(username, module, scope_key):
+    try:
+        doc_id = _draft_doc_id(username, module, scope_key)
+        _delete_erp_doc("erp_drafts", ERP_DRAFTS_TMP_FILE, doc_id)
+    except Exception:
+        pass
+
+
+def _get_all_teachers():
+    teachers = _load_erp_collection("erp_teachers", ERP_TEACHERS_TMP_FILE)
+    teachers.sort(key=lambda t: (str(t.get("name") or "").lower(), str(t.get("username") or "").lower()))
+    return teachers
+
+
+def _save_teacher(username, record):
+    clean_username = str(username or "").strip().lower()
+    doc_id = _safe_erp_doc_id(clean_username)
+    return _save_erp_doc("erp_teachers", ERP_TEACHERS_TMP_FILE, doc_id, record)
+
+
+def _delete_teacher(username):
+    clean_username = str(username or "").strip().lower()
+    doc_id = _safe_erp_doc_id(clean_username)
+    return _delete_erp_doc("erp_teachers", ERP_TEACHERS_TMP_FILE, doc_id)
+
+
+def _format_teacher_record(t):
+    return {
+        "id": str(t.get("id") or _safe_erp_doc_id(t.get("username") or "")),
+        "username": str(t.get("username") or "").strip().lower(),
+        "password": str(t.get("password") or ""),
+        "name": str(t.get("name") or ""),
+        "title": str(t.get("title") or "Class Teacher"),
+        "assignedGrade": str(t.get("assignedGrade") or ""),
+        "assignedSection": str(t.get("assignedSection") or ""),
+        "status": "Inactive" if str(t.get("status") or "Active").strip().lower() == "inactive" else "Active",
+        "createdAt": str(t.get("createdAt") or ""),
+        "updatedAt": str(t.get("updatedAt") or ""),
+    }
+
+
+@app.route("/api/erp/login", methods=["POST"])
+def erp_login():
+    _ensure_erp_seeded()
+    data = request.get_json(silent=True) or {}
+    login_type = str(data.get("loginType") or data.get("mode") or "").strip().lower()
+
+    if login_type == "parent":
+        admission_no = str(data.get("admissionNo") or "").strip()
+        submitted_dob = _normalize_dob(data.get("birthDate"))
+        if not _normalize_admission_no_token(admission_no) or not submitted_dob:
+            return jsonify({"error": "Admission Number and Date of Birth do not match our records."}), 401
+
+        try:
+            students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+        student = _find_student_by_admission_no(students, admission_no)
+        if not student or student.get("status") == "Deleted":
+            return jsonify({"error": "Admission Number and Date of Birth do not match our records."}), 401
+
+        stored_dob = _normalize_dob(student.get("birthDate"))
+        if not stored_dob or stored_dob != submitted_dob:
+            return jsonify({"error": "Admission Number and Date of Birth do not match our records."}), 401
+
+        user_payload = {
+            "username": student["admissionNo"],
+            "role": "parent",
+            "name": student["studentName"],
+            "title": f"{student['grade']} - Section {student['section']}",
+            "assignedGrade": student["grade"],
+            "assignedSection": student["section"],
+            "admissionNo": student["admissionNo"],
+        }
+        token = _sign_erp_token(user_payload)
+        _log_audit_event("LOGIN", user_payload, target=student["admissionNo"], details={"loginType": "parent"})
+        return _no_store_json({"success": True, "token": token, "user": user_payload})
+
+    if login_type == "staff":
+        username = str(data.get("username") or "").strip().lower()
+        password = str(data.get("password") or "").strip()
+
+        if not username or not password:
+            return jsonify({"error": "Staff ID and password are required."}), 401
+
+        principal_username = str(HARDCODED_ERP_PRINCIPAL.get("username") or "principal").strip().lower()
+        if username == principal_username:
+            dict_password = str(HARDCODED_ERP_PRINCIPAL.get("password") or "")
+            env_admin_pw = ADMIN_PASSWORD or os.environ.get("ADMIN_PASSWORD", "").strip()
+            valid_principal = (
+                (bool(dict_password) and hmac.compare_digest(password, dict_password))
+                or (bool(env_admin_pw) and hmac.compare_digest(password, env_admin_pw))
+            )
+            if not valid_principal:
+                return jsonify({"error": "Invalid Staff ID or password."}), 401
+
+            user_payload = {
+                "username": principal_username,
+                "role": "principal",
+                "name": str(HARDCODED_ERP_PRINCIPAL.get("name") or "Principal Office"),
+                "title": str(HARDCODED_ERP_PRINCIPAL.get("title") or "Principal / Admin"),
+                "assignedGrade": "",
+                "assignedSection": "",
+                "admissionNo": "",
+            }
+            token = _sign_erp_token(user_payload)
+            _log_audit_event("LOGIN", user_payload, target=principal_username, details={"loginType": "staff"})
+            return _no_store_json({"success": True, "token": token, "user": user_payload})
+
+        try:
+            teachers = _get_all_teachers()
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+
+        teacher_entry = next(
+            (t for t in teachers if str(t.get("username") or "").strip().lower() == username),
+            None,
+        )
+        if not teacher_entry:
+            return jsonify({"error": "Invalid Staff ID or password."}), 401
+
+        if str(teacher_entry.get("status") or "Active").strip().lower() == "inactive":
+            return jsonify({"error": "Your teacher account is inactive. Please contact the Principal."}), 403
+
+        stored_pw = str(teacher_entry.get("password") or "")
+        valid_teacher = bool(stored_pw) and hmac.compare_digest(password, stored_pw)
+        if not valid_teacher:
+            return jsonify({"error": "Invalid Staff ID or password."}), 401
+
+        assigned_grade = _parse_teacher_grade_scope(teacher_entry.get("assignedGrade"))
+        assigned_section = _parse_teacher_section_scope(teacher_entry.get("assignedSection"))
+
+        user_payload = {
+            "username": username,
+            "role": "teacher",
+            "name": str(teacher_entry.get("name") or username),
+            "title": str(teacher_entry.get("title") or "Class Teacher"),
+            "assignedGrade": assigned_grade,
+            "assignedSection": assigned_section,
+            "admissionNo": "",
+        }
+        token = _sign_erp_token(user_payload)
+        _log_audit_event(
+            "LOGIN",
+            user_payload,
+            target=username,
+            details={"loginType": "staff", "assignedGrade": assigned_grade, "assignedSection": assigned_section},
+        )
+        return _no_store_json({"success": True, "token": token, "user": user_payload})
+
+    return jsonify({"error": "Invalid loginType. Expected 'parent' or 'staff'."}), 400
+
+
+@app.route("/api/erp/logout", methods=["POST"])
+def erp_logout_route():
+    payload = _decode_erp_token_raw()
+    if payload:
+        _log_audit_event(
+            "LOGOUT",
+            payload,
+            target=str(payload.get("username") or ""),
+        )
+    return _no_store_json({"ok": True})
+
+
+@app.route("/api/erp/drafts", methods=["GET", "PUT"])
+def erp_drafts_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    username = str(user.get("username") or "").strip().lower()
+    if request.method == "GET":
+        module = str(request.args.get("module") or "").strip().lower()
+        scope_key = str(request.args.get("scopeKey") or "").strip()
+        if not module or not scope_key:
+            return jsonify({"error": "module and scopeKey are required."}), 400
+        doc_id = _draft_doc_id(username, module, scope_key)
+        db_client = _get_active_firestore_db()
+        if db_client is not None:
+            try:
+                snap = db_client.collection("erp_drafts").document(doc_id).get()
+                return _no_store_json({"draft": snap.to_dict() if snap.exists else None})
+            except Exception as e:
+                return jsonify({"error": str(e)}), 500
+        drafts = _read_erp_tmp_json(ERP_DRAFTS_TMP_FILE, [])
+        match = next((d for d in drafts if d.get("id") == doc_id), None)
+        return _no_store_json({"draft": match})
+
+    data = request.get_json(silent=True) or {}
+    module = str(data.get("module") or "").strip().lower()
+    scope_key = str(data.get("scopeKey") or "").strip()
+    draft_data = data.get("data")
+    if module not in ("attendance", "marks") or not scope_key:
+        return jsonify({"error": "Valid module ('attendance' or 'marks') and scopeKey are required."}), 400
+    doc_id = _draft_doc_id(username, module, scope_key)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    record = {
+        "id": doc_id,
+        "username": username,
+        "module": module,
+        "scopeKey": scope_key,
+        "data": draft_data if isinstance(draft_data, dict) else {},
+        "updatedAt": now_iso,
+    }
+    try:
+        saved = _save_erp_doc("erp_drafts", ERP_DRAFTS_TMP_FILE, doc_id, record)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    return _no_store_json({"ok": True, "draft": saved})
+
+
+@app.route("/api/erp/me", methods=["GET"])
+def erp_me():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    try:
+        students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if user.get("role") == "parent":
+        target_adm = str(user.get("admissionNo") or "").strip().upper()
+        student = next(
+            (s for s in students if str(s.get("admissionNo") or "").strip().upper() == target_adm),
+            None,
+        )
+        if not student:
+            return jsonify({"error": "Student record not found"}), 404
+        return _no_store_json({"user": user, "summary": {"student": _normalize_student_record(student)}})
+
+    active_students = [s for s in students if s.get("status", "Active") == "Active"]
+    class_counts = {}
+    section_counts = {}
+    iit_students = 0
+    for stu in active_students:
+        grade = stu.get("grade", "")
+        section = stu.get("section", "A")
+        if grade:
+            class_counts[grade] = class_counts.get(grade, 0) + 1
+            sec_key = f"{grade} - {section}"
+            section_counts[sec_key] = section_counts.get(sec_key, 0) + 1
+        if is_iit_eligible(grade, section):
+            iit_students += 1
+
+    return _no_store_json({
+        "user": user,
+        "summary": {
+            "totalStudents": len(students),
+            "activeStudents": len(active_students),
+            "classesCovered": len(class_counts),
+            "classCounts": class_counts,
+            "sectionCounts": section_counts,
+            "iitStudents": iit_students,
+            "streamCounts": {"IIT": iit_students, "IIT_FOUNDATION": iit_students},
+        },
+    })
+
+
+@app.route("/api/erp/teachers", methods=["GET", "POST"])
+def erp_teachers_collection_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only the Principal can manage teacher logins."}), 403
+
+    try:
+        teachers = _get_all_teachers()
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    if request.method == "GET":
+        return _no_store_json({"teachers": [_format_teacher_record(t) for t in teachers]})
+
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username") or "").strip().lower()
+    password = str(data.get("password") or "").strip()
+    name = str(data.get("name") or "").strip()
+    title = str(data.get("title") or "Class Teacher").strip() or "Class Teacher"
+    raw_grade = str(data.get("assignedGrade") or "").strip()
+    raw_section = str(data.get("assignedSection") or "").strip()
+    raw_status = str(data.get("status") or "Active").strip().lower()
+    status = "Inactive" if raw_status == "inactive" else "Active"
+
+    if not username or not re.match(r"^[a-z0-9._-]{2,40}$", username):
+        return jsonify({"error": "Login ID must be 2-40 characters using letters, numbers, '.', '_', or '-'."}), 400
+    if username == str(HARDCODED_ERP_PRINCIPAL.get("username") or "principal").strip().lower():
+        return jsonify({"error": "Login ID 'principal' is reserved for the Principal account."}), 400
+    if not name:
+        return jsonify({"error": "Teacher Full Name is required."}), 400
+    if not password:
+        return jsonify({"error": "Password is required."}), 400
+
+    if any(str(t.get("username") or "").strip().lower() == username for t in teachers):
+        return jsonify({"error": f"Teacher Login ID '{username}' already exists."}), 409
+
+    assigned_grade = _parse_teacher_grade_scope(raw_grade)
+    if not raw_grade or not assigned_grade:
+        return jsonify({"error": "Assigned Class (assignedGrade) is required ('ALL' or a valid class)."}), 400
+    assigned_section = _parse_teacher_section_scope(raw_section)
+    if not raw_section or not assigned_section:
+        return jsonify({"error": "Assigned Section (assignedSection) is required ('ALL', A, B, C, or D)."}), 400
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    record = {
+        "id": _safe_erp_doc_id(username),
+        "username": username,
+        "password": password,
+        "name": name,
+        "title": title,
+        "assignedGrade": assigned_grade,
+        "assignedSection": assigned_section,
+        "status": status,
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+    }
+    try:
+        saved = _save_teacher(username, record)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    _log_audit_event(
+        "TEACHER_CREATE",
+        user,
+        target=username,
+        details={"name": name, "assignedGrade": assigned_grade, "assignedSection": assigned_section, "status": status},
+    )
+    return _no_store_json({"success": True, "teacher": _format_teacher_record(saved)}, status=201)
+
+
+@app.route("/api/erp/teachers/<path:username>", methods=["PUT", "DELETE"])
+def erp_teacher_detail_route(username):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only the Principal can manage teacher logins."}), 403
+
+    target_username = str(username or "").strip().lower()
+    if not target_username:
+        return jsonify({"error": "Teacher username is required."}), 400
+    if target_username == str(HARDCODED_ERP_PRINCIPAL.get("username") or "principal").strip().lower():
+        return jsonify({"error": "The Principal account cannot be modified here."}), 400
+
+    try:
+        teachers = _get_all_teachers()
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    existing = next(
+        (t for t in teachers if str(t.get("username") or "").strip().lower() == target_username),
+        None,
+    )
+    if not existing:
+        return jsonify({"error": "Teacher account not found."}), 404
+
+    if request.method == "DELETE":
+        try:
+            _delete_teacher(target_username)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+        _log_audit_event(
+            "TEACHER_DELETE",
+            user,
+            target=target_username,
+            details={"name": existing.get("name", "")},
+        )
+        return _no_store_json({"success": True, "deleted": True})
+
+    data = request.get_json(silent=True) or {}
+    updated = dict(existing)
+    password_changed = False
+
+    if "name" in data:
+        new_name = str(data.get("name") or "").strip()
+        if not new_name:
+            return jsonify({"error": "Teacher Full Name cannot be empty."}), 400
+        updated["name"] = new_name
+
+    if "title" in data:
+        updated["title"] = str(data.get("title") or "Class Teacher").strip() or "Class Teacher"
+
+    if "password" in data:
+        new_pw = str(data.get("password") or "").strip()
+        if new_pw:
+            updated["password"] = new_pw
+            password_changed = True
+
+    if "assignedGrade" in data:
+        raw_grade = str(data.get("assignedGrade") or "").strip()
+        norm_g = _parse_teacher_grade_scope(raw_grade)
+        if not raw_grade or not norm_g:
+            return jsonify({"error": "Assigned Class (assignedGrade) is required ('ALL' or a valid class)."}), 400
+        updated["assignedGrade"] = norm_g
+
+    if "assignedSection" in data:
+        raw_sec = str(data.get("assignedSection") or "").strip()
+        norm_s = _parse_teacher_section_scope(raw_sec)
+        if not raw_sec or not norm_s:
+            return jsonify({"error": "Assigned Section (assignedSection) is required ('ALL', A, B, C, or D)."}), 400
+        updated["assignedSection"] = norm_s
+
+    final_grade = _parse_teacher_grade_scope(updated.get("assignedGrade"))
+    final_section = _parse_teacher_section_scope(updated.get("assignedSection"))
+    if not final_grade or not final_section:
+        return jsonify({"error": "Both Assigned Class and Assigned Section are required for teacher accounts."}), 400
+    updated["assignedGrade"] = final_grade
+    updated["assignedSection"] = final_section
+
+    prev_status = "Inactive" if str(existing.get("status") or "Active").strip().lower() == "inactive" else "Active"
+    if "status" in data:
+        updated["status"] = (
+            "Inactive" if str(data.get("status") or "").strip().lower() == "inactive" else "Active"
+        )
+    new_status = "Inactive" if str(updated.get("status") or "Active").strip().lower() == "inactive" else "Active"
+
+    updated["username"] = target_username
+    updated["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    try:
+        saved = _save_teacher(target_username, updated)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    audit_details = {
+        "name": updated.get("name", ""),
+        "assignedGrade": final_grade,
+        "assignedSection": final_section,
+        "status": new_status,
+        "passwordChanged": password_changed,
+    }
+    if prev_status != new_status:
+        _log_audit_event(
+            "TEACHER_ACTIVATE" if new_status == "Active" else "TEACHER_DEACTIVATE",
+            user,
+            target=target_username,
+            details=audit_details,
+        )
+    elif password_changed:
+        _log_audit_event("TEACHER_PASSWORD_RESET", user, target=target_username, details=audit_details)
+    else:
+        _log_audit_event("TEACHER_UPDATE", user, target=target_username, details=audit_details)
+
+    return _no_store_json({"success": True, "teacher": _format_teacher_record(saved)})
+
+
+@app.route("/api/erp/students", methods=["GET", "POST"])
+def erp_students_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    try:
+        students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    storage_mode = "firestore" if _get_active_firestore_db() is not None else "tmp_fallback"
+
+    if request.method == "GET":
+        if user.get("role") == "parent":
+            target_adm = str(user.get("admissionNo") or "").strip().upper()
+            own = [
+                _normalize_student_record(s)
+                for s in students
+                if str(s.get("admissionNo") or "").strip().upper() == target_adm
+            ]
+            return _no_store_json({"students": own, "storage": storage_mode})
+
+        grade_filter = str(request.args.get("grade") or "").strip()
+        section_filter = str(request.args.get("section") or "").strip().upper()
+        status_filter = str(request.args.get("status") or "").strip()
+        q = str(request.args.get("q") or "").strip().lower()
+
+        if user.get("role") == "teacher":
+            t_grade = str(user.get("assignedGrade") or "").strip()
+            t_section = str(user.get("assignedSection") or "").strip().upper()
+            has_req_grade = bool(grade_filter and grade_filter.lower() != "all")
+            has_req_section = bool(section_filter and section_filter.upper() != "ALL")
+            req_grade = (_normalize_erp_grade(grade_filter) or grade_filter) if has_req_grade else (
+                "" if t_grade.upper() == "ALL" else t_grade
+            )
+            req_section = _normalize_erp_section(section_filter) if has_req_section else (
+                "" if t_section == "ALL" else t_section
+            )
+            access_err = _check_teacher_class_access(
+                user,
+                req_grade or ("Class 9" if t_grade.upper() == "ALL" else t_grade),
+                req_section or ("A" if t_section == "ALL" else t_section),
+            )
+            if access_err:
+                return jsonify(access_err[0]), access_err[1]
+            grade_filter = req_grade
+            section_filter = req_section
+
+        filtered = []
+        for stu in students:
+            if user.get("role") == "teacher" and _check_teacher_class_access(user, stu.get("grade"), stu.get("section")):
+                continue
+            if grade_filter and grade_filter != "All" and stu.get("grade") != grade_filter:
+                continue
+            if section_filter and section_filter != "ALL" and str(stu.get("section") or "").upper() != section_filter:
+                continue
+            if status_filter and status_filter != "All" and stu.get("status") != status_filter:
+                continue
+            if q:
+                hay = " ".join([
+                    str(stu.get("admissionNo", "")),
+                    str(stu.get("studentName", "")),
+                    str(stu.get("guardianName", "")),
+                    str(stu.get("phone", "")),
+                ]).lower()
+                if q not in hay:
+                    continue
+            filtered.append(_normalize_student_record(stu))
+
+        return _no_store_json({"students": filtered, "storage": storage_mode})
+
+    # POST: Create new student (principal only)
+    role = user.get("role")
+    if role != "principal":
+        return jsonify({"error": "Only the Principal can create student records."}), 403
+
+    data = request.get_json(silent=True) or {}
+    student_name = str(data.get("studentName") or "").strip()
+    grade = _normalize_erp_grade(data.get("grade"))
+    section = _normalize_erp_section(data.get("section"))
+    birth_date = _normalize_dob(data.get("birthDate"))
+
+    if not student_name or not grade or not section or not birth_date:
+        return jsonify({"error": "studentName, valid grade, section, and birthDate (YYYY-MM-DD) are required."}), 400
+
+    if role == "teacher" and user.get("assignedGrade"):
+        if grade != user.get("assignedGrade") or (
+            user.get("assignedSection") and section != user.get("assignedSection")
+        ):
+            return jsonify({
+                "error": f"Class Teacher access restricted to {user.get('assignedGrade')} Section {user.get('assignedSection')}."
+            }), 403
+
+    admission_no = str(data.get("admissionNo") or "").strip().upper() or _next_admission_no(students)
+    if any(str(s.get("admissionNo") or "").strip().upper() == admission_no for s in students):
+        return jsonify({"error": f"Admission No. {admission_no} already exists."}), 409
+
+    roll_no = str(data.get("rollNo") or "").strip() or _next_roll_no(students, grade, section)
+    stream = "IIT" if is_iit_eligible(grade, section) else ""
+    gender = "Female" if str(data.get("gender") or "").strip().lower() == "female" else "Male"
+    status = "Inactive" if str(data.get("status") or "Active").strip() == "Inactive" else "Active"
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    doc_id = _safe_student_doc_id(admission_no)
+
+    new_student = {
+        "id": doc_id,
+        "admissionNo": admission_no,
+        "rollNo": roll_no,
+        "studentName": student_name,
+        "grade": grade,
+        "section": section,
+        "stream": stream,
+        "gender": gender,
+        "guardianName": str(data.get("guardianName") or "").strip(),
+        "phone": str(data.get("phone") or "").strip(),
+        "email": str(data.get("email") or "").strip(),
+        "birthDate": birth_date,
+        "address": str(data.get("address") or "").strip(),
+        "status": status,
+        "createdAt": now_iso,
+        "updatedAt": now_iso,
+    }
+    try:
+        saved = _save_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id, new_student)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    _log_audit_event(
+        "STUDENT_CREATE",
+        user,
+        target=admission_no,
+        details={"studentName": student_name, "grade": grade, "section": section},
+    )
+    return _no_store_json({"ok": True, "success": True, "student": saved, "storage": storage_mode}, status=201)
+
+
+@app.route("/api/erp/students/<path:admission_no>", methods=["PUT", "DELETE"])
+def erp_student_detail_route(admission_no):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    norm_adm = str(admission_no or "").strip().upper()
+    try:
+        try:
+            students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    existing = next(
+        (s for s in students if str(s.get("admissionNo") or "").strip().upper() == norm_adm),
+        None,
+    )
+    if not existing:
+        return jsonify({"error": "Student not found"}), 404
+
+    doc_id = str(existing.get("id") or _safe_student_doc_id(existing["admissionNo"]))
+    storage_mode = "firestore" if _get_active_firestore_db() is not None else "tmp_fallback"
+
+    role = user.get("role")
+    if request.method == "PUT":
+        if role != "principal":
+            return jsonify({"error": "Only the Principal can update student records."}), 403
+
+        data = request.get_json(silent=True) or {}
+        updated = dict(existing)
+
+        if "studentName" in data and str(data.get("studentName") or "").strip():
+            updated["studentName"] = str(data["studentName"]).strip()
+        if "grade" in data:
+            new_grade = _normalize_erp_grade(data.get("grade"))
+            if not new_grade:
+                return jsonify({"error": f"Invalid grade: {data.get('grade')}"}), 400
+            updated["grade"] = new_grade
+        elif updated.get("grade"):
+            updated["grade"] = _normalize_erp_grade(updated.get("grade")) or updated.get("grade")
+        if "section" in data:
+            updated["section"] = _normalize_erp_section(data.get("section"))
+        else:
+            updated["section"] = _normalize_erp_section(updated.get("section"))
+        if "rollNo" in data:
+            updated["rollNo"] = str(data.get("rollNo") or "").strip()
+        updated["stream"] = "IIT" if is_iit_eligible(updated.get("grade"), updated.get("section")) else ""
+        if "gender" in data:
+            updated["gender"] = "Female" if str(data.get("gender") or "").strip().lower() == "female" else "Male"
+        if "guardianName" in data:
+            updated["guardianName"] = str(data.get("guardianName") or "").strip()
+        if "phone" in data:
+            updated["phone"] = str(data.get("phone") or "").strip()
+        if "email" in data:
+            updated["email"] = str(data.get("email") or "").strip()
+        if "address" in data:
+            updated["address"] = str(data.get("address") or "").strip()
+        if "status" in data:
+            updated["status"] = "Inactive" if str(data.get("status") or "").strip() == "Inactive" else "Active"
+        if "birthDate" in data and str(data.get("birthDate") or "").strip():
+            norm_dob = _normalize_dob(data.get("birthDate"))
+            if not norm_dob:
+                return jsonify({"error": "Invalid birthDate format. Expected YYYY-MM-DD."}), 400
+            updated["birthDate"] = norm_dob
+        elif updated.get("birthDate"):
+            norm_existing_dob = _normalize_dob(updated.get("birthDate"))
+            if norm_existing_dob:
+                updated["birthDate"] = norm_existing_dob
+
+        if role == "teacher" and user.get("assignedGrade"):
+            if updated.get("grade") != user.get("assignedGrade") or (
+                user.get("assignedSection") and updated.get("section") != user.get("assignedSection")
+            ):
+                return jsonify({"error": "Teachers cannot move students outside their assigned class and section."}), 403
+
+        updated["id"] = doc_id
+        updated["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            saved = _save_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id, updated)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+        _log_audit_event(
+            "STUDENT_UPDATE",
+            user,
+            target=existing["admissionNo"],
+            details={"studentName": updated.get("studentName"), "grade": updated.get("grade"), "section": updated.get("section")},
+        )
+        return _no_store_json({"ok": True, "success": True, "student": saved, "storage": storage_mode})
+
+    # DELETE: Principal only
+    if role != "principal":
+        return jsonify({"error": "Only Principal / Admin can remove or deactivate students."}), 403
+
+    hard_delete = str(request.args.get("hard") or "").strip().lower() == "true"
+    if hard_delete:
+        try:
+            _delete_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+        _log_audit_event(
+            "STUDENT_DELETE",
+            user,
+            target=existing["admissionNo"],
+            details={"hardDelete": True, "studentName": existing.get("studentName")},
+        )
+        return _no_store_json({"ok": True, "success": True, "deleted": True, "admissionNo": existing["admissionNo"], "storage": storage_mode})
+
+    updated = dict(existing)
+    updated["id"] = doc_id
+    updated["status"] = "Active" if existing.get("status") == "Inactive" else "Inactive"
+    updated["updatedAt"] = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    try:
+        saved = _save_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id, updated)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    _log_audit_event(
+        "STUDENT_DELETE",
+        user,
+        target=existing["admissionNo"],
+        details={"hardDelete": False, "newStatus": updated["status"], "studentName": existing.get("studentName")},
+    )
+    return _no_store_json({"ok": True, "success": True, "student": saved, "storage": storage_mode})
+
+
+def _process_bulk_student_rows(rows, user):
+    role = user.get("role")
+    existing_list = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+    by_adm = {str(s.get("admissionNo") or "").strip().upper(): s for s in existing_list if s.get("admissionNo")}
+    working_list = list(existing_list)
+
+    imported = 0
+    updated_count = 0
+    skipped = 0
+    errors = []
+    to_persist = {}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    for idx, row in enumerate(rows, start=1):
+        if not isinstance(row, dict):
+            errors.append({"row": idx, "error": "Invalid row object"})
+            skipped += 1
+            continue
+
+        student_name = str(row.get("studentName") or "").strip()
+        grade = _normalize_erp_grade(row.get("grade") or row.get("className"))
+        section = _normalize_erp_section(row.get("section"))
+
+        if not student_name or not grade:
+            errors.append({"row": idx, "error": "Missing studentName or valid grade"})
+            skipped += 1
+            continue
+
+        if role == "teacher" and user.get("assignedGrade"):
+            if grade != user.get("assignedGrade") or (
+                user.get("assignedSection") and section != user.get("assignedSection")
+            ):
+                errors.append({"row": idx, "error": f"Row grade/section outside teacher assignment ({user.get('assignedGrade')} - {user.get('assignedSection')})"})
+                skipped += 1
+                continue
+
+        raw_dob = str(row.get("birthDate") or "").strip()
+        birth_date = _normalize_dob(raw_dob) if raw_dob else "2013-01-01"
+        if not birth_date:
+            errors.append({"row": idx, "error": f"Invalid birthDate: {raw_dob}"})
+            skipped += 1
+            continue
+
+        adm_no = str(row.get("admissionNo") or "").strip().upper()
+        if not adm_no:
+            adm_no = _next_admission_no(working_list)
+
+        existing = by_adm.get(adm_no)
+        roll_no = str(row.get("rollNo") or (existing.get("rollNo") if existing else "") or "").strip()
+        if not roll_no:
+            roll_no = _next_roll_no(working_list, grade, section)
+
+        stream = "IIT" if is_iit_eligible(grade, section) else ""
+        raw_gender = str(row.get("gender") or (existing.get("gender") if existing else "Male") or "Male").strip().lower()
+        gender = "Female" if raw_gender == "female" else "Male"
+        raw_status = str(row.get("status") or (existing.get("status") if existing else "Active") or "Active").strip()
+        status = "Inactive" if raw_status == "Inactive" else "Active"
+
+        safe_adm_id = _safe_student_doc_id(adm_no)
+        record = {
+            "id": safe_adm_id,
+            "admissionNo": adm_no,
+            "rollNo": roll_no,
+            "studentName": student_name,
+            "grade": grade,
+            "section": section,
+            "stream": stream,
+            "gender": gender,
+            "guardianName": str(row.get("guardianName") or (existing.get("guardianName") if existing else "") or "").strip(),
+            "phone": str(row.get("phone") or (existing.get("phone") if existing else "") or "").strip(),
+            "email": str(row.get("email") or (existing.get("email") if existing else "") or "").strip(),
+            "birthDate": birth_date,
+            "address": str(row.get("address") or (existing.get("address") if existing else "") or "").strip(),
+            "status": status,
+            "createdAt": (existing.get("createdAt") if existing else None) or now_iso,
+            "updatedAt": now_iso,
+        }
+
+        if existing:
+            updated_count += 1
+        else:
+            imported += 1
+            working_list.append(record)
+        by_adm[adm_no] = record
+        to_persist[safe_adm_id] = record
+
+    if to_persist:
+        _batch_save_erp_docs("erp_students", ERP_STUDENTS_TMP_FILE, to_persist)
+
+    return {
+        "success": True,
+        "imported": imported,
+        "updated": updated_count,
+        "skipped": skipped,
+        "errors": errors,
+        "storage": "firestore" if _get_active_firestore_db() is not None else "tmp_fallback",
+    }
+
+
+IMPORT_HEADER_ALIASES = {
+    "admissionno": "admissionNo",
+    "admno": "admissionNo",
+    "admissionnumber": "admissionNo",
+    "admnno": "admissionNo",
+    "rollno": "rollNo",
+    "rollnumber": "rollNo",
+    "roll": "rollNo",
+    "studentname": "studentName",
+    "name": "studentName",
+    "fullname": "studentName",
+    "pupilname": "studentName",
+    "grade": "grade",
+    "class": "grade",
+    "classname": "grade",
+    "std": "grade",
+    "standard": "grade",
+    "section": "section",
+    "sec": "section",
+    "stream": "stream",
+    "track": "stream",
+    "gender": "gender",
+    "sex": "gender",
+    "birthdate": "birthDate",
+    "dob": "birthDate",
+    "dateofbirth": "birthDate",
+    "guardianname": "guardianName",
+    "guardian": "guardianName",
+    "parentname": "guardianName",
+    "parent": "guardianName",
+    "fathername": "guardianName",
+    "mothername": "guardianName",
+    "phone": "phone",
+    "mobile": "phone",
+    "mobileno": "phone",
+    "phonenumber": "phone",
+    "contact": "phone",
+    "contactno": "phone",
+    "email": "email",
+    "emailid": "email",
+    "address": "address",
+    "residence": "address",
+    "status": "status",
+}
+
+
+def _canonical_import_header(raw_header):
+    cleaned = re.sub(r"[^a-z0-9]", "", str(raw_header or "").strip().lower())
+    return IMPORT_HEADER_ALIASES.get(cleaned, str(raw_header or "").strip())
+
+
+def _clean_import_cell(raw_val, field_key):
+    val = str(raw_val or "").strip()
+    if not val:
+        return ""
+    if re.match(r"^\d+\.0+$", val):
+        val = val.split(".", 1)[0]
+    if field_key == "birthDate" and not _normalize_dob(val):
+        try:
+            serial = float(val)
+            if 1000 <= serial <= 90000:
+                base_date = datetime.date(1899, 12, 30)
+                converted = base_date + datetime.timedelta(days=int(serial))
+                return converted.strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+    return val
+
+
+def _rows_from_matrix(matrix):
+    non_empty = [row for row in matrix if any(str(c or "").strip() for c in row)]
+    if len(non_empty) < 2:
+        return []
+    headers = [_canonical_import_header(h) for h in non_empty[0]]
+    parsed = []
+    for raw_row in non_empty[1:]:
+        item = {}
+        has_val = False
+        for idx, h in enumerate(headers):
+            if not h:
+                continue
+            cell_raw = raw_row[idx] if idx < len(raw_row) else ""
+            cleaned = _clean_import_cell(cell_raw, h)
+            if cleaned:
+                has_val = True
+            item[h] = cleaned
+        if has_val:
+            parsed.append(item)
+    return parsed
+
+
+def _parse_csv_bytes(raw_bytes):
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("latin-1")
+    sample = text[:4096]
+    delimiter = "\t" if ("\t" in sample and "," not in sample.splitlines()[0]) else ","
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    return _rows_from_matrix(list(reader))
+
+
+def _col_ref_to_index(cell_ref):
+    letters = "".join(ch for ch in str(cell_ref or "") if ch.isalpha()).upper()
+    if not letters:
+        return None
+    idx = 0
+    for ch in letters:
+        idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx - 1
+
+
+def _strip_xml_ns(tag):
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _parse_xlsx_bytes(raw_bytes):
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        names = set(zf.namelist())
+        names_lower = {n.lower(): n for n in names}
+
+        shared_strings = []
+        ss_name = names_lower.get("xl/sharedstrings.xml")
+        if ss_name:
+            ss_root = ET.fromstring(zf.read(ss_name))
+            for si in ss_root:
+                if _strip_xml_ns(si.tag) != "si":
+                    continue
+                parts = []
+                for child in si:
+                    ctag = _strip_xml_ns(child.tag)
+                    if ctag == "t" and child.text:
+                        parts.append(child.text)
+                    elif ctag == "r":
+                        for sub in child:
+                            if _strip_xml_ns(sub.tag) == "t" and sub.text:
+                                parts.append(sub.text)
+                shared_strings.append("".join(parts))
+
+        sheet_path = None
+        # Resolve primary worksheet via workbook.xml + workbook.xml.rels when available
+        wb_name = names_lower.get("xl/workbook.xml")
+        wb_rels_name = names_lower.get("xl/_rels/workbook.xml.rels")
+        if wb_name and wb_rels_name:
+            try:
+                wb_root = ET.fromstring(zf.read(wb_name))
+                rel_root = ET.fromstring(zf.read(wb_rels_name))
+                rel_map = {}
+                for rel in rel_root:
+                    if _strip_xml_ns(rel.tag) == "Relationship":
+                        rid = rel.attrib.get("Id", "")
+                        target = rel.attrib.get("Target", "").lstrip("/")
+                        if rid and target:
+                            full_target = target if target.startswith("xl/") else f"xl/{target}"
+                            rel_map[rid] = full_target
+                for elem in wb_root.iter():
+                    if _strip_xml_ns(elem.tag) == "sheet":
+                        rid = next(
+                            (v for k, v in elem.attrib.items() if k == "r:id" or k.endswith("}id")),
+                            "",
+                        )
+                        mapped = rel_map.get(rid)
+                        if mapped and mapped.lower() in names_lower:
+                            sheet_path = names_lower[mapped.lower()]
+                            break
+            except Exception:
+                sheet_path = None
+
+        if not sheet_path:
+            if "xl/worksheets/sheet1.xml" in names_lower:
+                sheet_path = names_lower["xl/worksheets/sheet1.xml"]
+            else:
+                candidates = sorted(
+                    n for n in names if n.lower().startswith("xl/worksheets/sheet") and n.lower().endswith(".xml")
+                )
+                if candidates:
+                    sheet_path = candidates[0]
+        if not sheet_path:
+            raise ValueError("No worksheet found in Excel file.")
+
+        ws_root = ET.fromstring(zf.read(sheet_path))
+        matrix = []
+        for elem in ws_root.iter():
+            if _strip_xml_ns(elem.tag) != "row":
+                continue
+            row_cells = {}
+            seq_col = 0
+            for c in elem:
+                if _strip_xml_ns(c.tag) != "c":
+                    continue
+                col_idx = _col_ref_to_index(c.attrib.get("r"))
+                if col_idx is None:
+                    col_idx = seq_col
+                seq_col = col_idx + 1
+
+                cell_type = c.attrib.get("t", "")
+                val_text = ""
+                if cell_type == "inlineStr":
+                    parts = [
+                        t.text for t in c.iter()
+                        if _strip_xml_ns(t.tag) == "t" and t.text
+                    ]
+                    val_text = "".join(parts)
+                else:
+                    v_el = next((ch for ch in c if _strip_xml_ns(ch.tag) == "v"), None)
+                    raw_v = (v_el.text or "") if v_el is not None else ""
+                    if cell_type == "s" and raw_v:
+                        try:
+                            s_idx = int(raw_v)
+                            val_text = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else ""
+                        except ValueError:
+                            val_text = raw_v
+                    elif cell_type == "b":
+                        val_text = "TRUE" if raw_v == "1" else "FALSE"
+                    else:
+                        val_text = raw_v
+                row_cells[col_idx] = val_text
+
+            if row_cells:
+                max_col = max(row_cells.keys())
+                matrix.append([row_cells.get(i, "") for i in range(max_col + 1)])
+
+    return _rows_from_matrix(matrix)
+
+
+def _xlsx_col_letter(idx):
+    out = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _build_sample_students_xlsx():
+    headers = [
+        "Admission No",
+        "Roll No",
+        "Student Name",
+        "Grade",
+        "Section",
+        "Stream",
+        "Gender",
+        "DOB",
+        "Guardian Name",
+        "Phone",
+        "Address",
+    ]
+    sample_rows = [
+        [
+            "VBHS-2601",
+            "1",
+            "Aarav Kumar",
+            "Class 9",
+            "D",
+            "IIT",
+            "Male",
+            "2012-04-15",
+            "Ramesh Kumar",
+            "9876543210",
+            "Madanapalle",
+        ],
+        [
+            "VBHS-2602",
+            "2",
+            "Ananya Reddy",
+            "Class 8",
+            "A",
+            "",
+            "Female",
+            "2013-08-22",
+            "Suresh Reddy",
+            "9876543211",
+            "Madanapalle",
+        ],
+    ]
+    all_rows = [headers] + sample_rows
+    col_widths = [16, 10, 22, 12, 10, 18, 10, 14, 20, 15, 18]
+    cols_xml = "".join(
+        f'<col min="{idx}" max="{idx}" width="{width}" customWidth="1"/>'
+        for idx, width in enumerate(col_widths, start=1)
+    )
+
+    rows_xml = []
+    for r_idx, row_vals in enumerate(all_rows, start=1):
+        style_idx = "1" if r_idx == 1 else "0"
+        cells_xml = []
+        for c_idx, val in enumerate(row_vals):
+            ref = f"{_xlsx_col_letter(c_idx)}{r_idx}"
+            cells_xml.append(
+                f'<c r="{ref}" s="{style_idx}" t="inlineStr"><is><t xml:space="preserve">{xml_escape(str(val))}</t></is></c>'
+            )
+        rows_xml.append(f'<row r="{r_idx}" spans="1:{len(headers)}">{"".join(cells_xml)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<dimension ref="A1:{_xlsx_col_letter(len(headers) - 1)}{len(all_rows)}"/>'
+        '<sheetViews><sheetView tabSelected="1" workbookViewId="0"/></sheetViews>'
+        '<sheetFormatPr defaultRowHeight="15"/>'
+        f'<cols>{cols_xml}</cols>'
+        f'<sheetData>{"".join(rows_xml)}</sheetData>'
+        '</worksheet>'
+    )
+    styles_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<fonts count="2">'
+        '<font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+        '</fonts>'
+        '<fills count="2">'
+        '<fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '</fills>'
+        '<borders count="1">'
+        '<border><left/><right/><top/><bottom/><diagonal/></border>'
+        '</borders>'
+        '<cellStyleXfs count="1">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>'
+        '</cellStyleXfs>'
+        '<cellXfs count="2">'
+        '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+        '</cellXfs>'
+        '<cellStyles count="1">'
+        '<cellStyle name="Normal" xfId="0" builtinId="0"/>'
+        '</cellStyles>'
+        '</styleSheet>'
+    )
+    content_types_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<bookViews><workbookView xWindow="0" yWindow="0" windowWidth="24000" windowHeight="12000"/></bookViews>'
+        '<sheets><sheet name="Students" sheetId="1" r:id="rId1"/></sheets>'
+        '</workbook>'
+    )
+    wb_rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>'
+    )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types_xml)
+        zf.writestr("_rels/.rels", rels_xml)
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels_xml)
+        zf.writestr("xl/styles.xml", styles_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    buf.seek(0)
+    return buf
+
+
+@app.route("/api/erp/students/sample-xlsx", methods=["GET"])
+def erp_students_sample_xlsx():
+    buf = _build_sample_students_xlsx()
+    return send_file(
+        buf,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name="VBHS_Students_Sample.xlsx",
+    )
+
+
+@app.route("/api/erp/students/import-file", methods=["POST"])
+def erp_students_import_file():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only the Principal can import student records."}), 403
+
+    _ensure_erp_seeded()
+
+    filename = ""
+    raw_bytes = b""
+
+    if "file" in request.files and request.files["file"]:
+        uploaded = request.files["file"]
+        filename = str(uploaded.filename or "").strip()
+        raw_bytes = uploaded.read()
+    else:
+        data = request.get_json(silent=True) or {}
+        filename = str(data.get("fileName") or "").strip()
+        b64 = str(data.get("base64Data") or "").strip()
+        if b64.startswith("data:") and "," in b64:
+            b64 = b64.split(",", 1)[1]
+        if b64:
+            try:
+                raw_bytes = base64.b64decode(b64)
+            except Exception:
+                return jsonify({"error": "Invalid base64 file payload."}), 400
+
+    if not raw_bytes:
+        return jsonify({"error": "Please upload a non-empty .xlsx, .xls, or .csv file."}), 400
+
+    lower_name = filename.lower()
+    is_zip_xlsx = raw_bytes[:2] == b"PK"
+    is_ole_xls = raw_bytes[:4] == b"\xd0\xcf\x11\xe0"
+
+    if is_ole_xls:
+        return jsonify({
+            "error": "Legacy binary .xls files are not supported. Please save as .xlsx (Excel Workbook) or .csv and upload again."
+        }), 400
+
+    try:
+        if is_zip_xlsx or lower_name.endswith(".xlsx"):
+            rows = _parse_xlsx_bytes(raw_bytes)
+        else:
+            rows = _parse_csv_bytes(raw_bytes)
+    except zipfile.BadZipFile:
+        return jsonify({"error": "Could not read Excel workbook. Ensure it is a valid .xlsx or .csv file."}), 400
+    except Exception as e:
+        return jsonify({"error": f"Failed to parse uploaded file: {e}"}), 400
+
+    if not rows:
+        return jsonify({"error": "No student rows found in file. Verify column headers against the sample template."}), 400
+
+    try:
+        result = _process_bulk_student_rows(rows, user)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    _log_audit_event(
+        "STUDENT_IMPORT",
+        user,
+        target=filename or "import-file",
+        details={"imported": result.get("imported"), "updated": result.get("updated"), "skipped": result.get("skipped")},
+    )
+    return _no_store_json(result)
+
+
+@app.route("/api/erp/students/bulk", methods=["POST"])
+def erp_students_bulk():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role != "principal":
+        return jsonify({"error": "Only the Principal can import student records."}), 403
+
+    _ensure_erp_seeded()
+    data = request.get_json(silent=True) or {}
+    rows = data.get("students")
+    if not isinstance(rows, list) or not rows:
+        return jsonify({"error": "Expected a non-empty 'students' list."}), 400
+
+    try:
+        result = _process_bulk_student_rows(rows, user)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    _log_audit_event(
+        "STUDENT_IMPORT",
+        user,
+        target="bulk-csv",
+        details={"imported": result.get("imported"), "updated": result.get("updated"), "skipped": result.get("skipped")},
+    )
+    return _no_store_json(result)
+
+
+@app.route("/api/erp/students/sync-admissions", methods=["POST"])
+def erp_sync_approved_admissions():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only the Principal can sync admissions."}), 403
+
+    admissions = load_admissions()
+    try:
+        existing_list = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    existing_adms = {str(s.get("admissionNo") or "").strip().upper() for s in existing_list}
+
+    synced = 0
+    skipped = 0
+    to_persist = {}
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    for adm in admissions:
+        if adm.get("status") != "Approved":
+            continue
+        adm_no = str(adm.get("referenceCode") or adm.get("id") or "").strip().upper()
+        grade = _normalize_erp_grade(adm.get("grade"))
+        birth_date = _normalize_dob(adm.get("birthDate"))
+        if not adm_no or adm_no in existing_adms or not grade or not birth_date:
+            skipped += 1
+            continue
+        section = _normalize_erp_section(adm.get("section") or "A")
+        record = {
+            "id": adm_no,
+            "admissionNo": adm_no,
+            "rollNo": _next_roll_no(existing_list, grade, section),
+            "studentName": str(adm.get("studentName") or "").strip(),
+            "grade": grade,
+            "section": section,
+            "stream": "IIT" if is_iit_eligible(grade, section) else "",
+            "gender": "Female" if str(adm.get("gender") or "").lower() == "female" else "Male",
+            "guardianName": str(adm.get("guardianName") or "").strip(),
+            "phone": str(adm.get("phone") or "").strip(),
+            "email": str(adm.get("email") or "").strip(),
+            "birthDate": birth_date,
+            "address": str(adm.get("address") or "").strip(),
+            "status": "Active",
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+        }
+        existing_list.append(record)
+        existing_adms.add(adm_no)
+        to_persist[adm_no] = record
+        synced += 1
+
+    if to_persist:
+        _batch_save_erp_docs("erp_students", ERP_STUDENTS_TMP_FILE, to_persist)
+
+    _log_audit_event(
+        "STUDENT_IMPORT",
+        user,
+        target="sync-admissions",
+        details={"synced": synced, "skipped": skipped},
+    )
+    return _no_store_json({"success": True, "synced": synced, "skipped": skipped})
+
+
+# --- ERP Phase 2: Fast Daily Attendance (erp_attendance) ---
+
+_ATTENDANCE_STATUS_MAP = {
+    "P": "Present",
+    "PRESENT": "Present",
+    "A": "Absent",
+    "ABSENT": "Absent",
+    "L": "Present",
+    "LATE": "Present",
+}
+
+
+def _ist_today_str():
+    ist_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
+    return ist_now.strftime("%Y-%m-%d")
+
+
+def _normalize_attendance_date(raw_date):
+    val = str(raw_date or "").strip()
+    if not val:
+        return _ist_today_str()
+    try:
+        return datetime.datetime.strptime(val, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def _normalize_attendance_month(raw_month, fallback_date=None):
+    val = str(raw_month or "").strip()
+    if not val:
+        base = fallback_date or _ist_today_str()
+        return base[:7]
+    try:
+        return datetime.datetime.strptime(val, "%Y-%m").strftime("%Y-%m")
+    except ValueError:
+        return ""
+
+
+def _normalize_attendance_status(raw_status):
+    return _ATTENDANCE_STATUS_MAP.get(str(raw_status or "").strip().upper(), "")
+
+
+def _attendance_doc_id(date_str, grade, section):
+    return _safe_erp_doc_id(f"{grade}_{section}_{date_str}")
+
+
+def _is_sunday_date(date_str):
+    try:
+        return datetime.datetime.strptime(date_str, "%Y-%m-%d").weekday() == 6
+    except ValueError:
+        return False
+
+
+def _is_holiday_doc(doc):
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("isHoliday") is True:
+        return True
+    return str(doc.get("dayType") or "working").strip().lower() == "holiday"
+
+
+def _resolve_date_day_status(all_attendance, grade, section, date_str):
+    class_doc = next(
+        (
+            d for d in all_attendance
+            if d.get("grade") == grade
+            and str(d.get("section") or "A").upper() == section
+            and d.get("date") == date_str
+        ),
+        None,
+    )
+    if class_doc is not None:
+        is_hol = _is_holiday_doc(class_doc)
+        return {
+            "doc": class_doc,
+            "alreadyMarked": True,
+            "isDefaultSunday": False,
+            "dayType": "holiday" if is_hol else "working",
+            "isHoliday": is_hol,
+            "holidayReason": str(class_doc.get("holidayReason") or ("School Holiday" if is_hol else "")),
+            "markedByName": class_doc.get("markedByName", ""),
+            "updatedAt": class_doc.get("updatedAt", ""),
+        }
+
+    if _is_sunday_date(date_str):
+        return {
+            "doc": None,
+            "alreadyMarked": False,
+            "isDefaultSunday": True,
+            "dayType": "holiday",
+            "isHoliday": True,
+            "holidayReason": "Sunday",
+            "markedByName": "",
+            "updatedAt": "",
+        }
+
+    return {
+        "doc": None,
+        "alreadyMarked": False,
+        "isDefaultSunday": False,
+        "dayType": "working",
+        "isHoliday": False,
+        "holidayReason": "",
+        "markedByName": "",
+        "updatedAt": "",
+    }
+
+
+def _compute_attendance_counts(records_list, holidays_count=0):
+    working_days = len(records_list)
+    present = sum(1 for st in records_list if st == "Present")
+    absent = sum(1 for st in records_list if st == "Absent")
+    percentage = round((present / working_days) * 100, 1) if working_days > 0 else 0
+    return {
+        "workingDays": working_days,
+        "present": present,
+        "absent": absent,
+        "holidays": holidays_count,
+        "percentage": percentage,
+    }
+
+
+@app.route("/api/erp/attendance", methods=["GET", "POST"])
+def erp_attendance_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    _ensure_erp_seeded()
+
+    if request.method == "GET":
+        grade, section, access_err = _resolve_grade_section_for_user(
+            user, request.args.get("grade"), request.args.get("section")
+        )
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+        date_str = _normalize_attendance_date(request.args.get("date"))
+
+        if not grade or not section or not date_str:
+            return jsonify({"error": "Valid grade, section, and date (YYYY-MM-DD) are required."}), 400
+
+        try:
+            all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+            all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+
+        class_students = [
+            s for s in all_students
+            if s.get("grade") == grade
+            and str(s.get("section") or "A").upper() == section
+            and s.get("status", "Active") == "Active"
+        ]
+
+        day_info = _resolve_date_day_status(all_attendance, grade, section, date_str)
+        target_doc = day_info["doc"] if not day_info["isHoliday"] else None
+        target_records = (target_doc.get("records") or {}) if target_doc else {}
+
+        students_out = []
+        for stu in class_students:
+            adm_no = str(stu.get("admissionNo") or "").strip().upper()
+            existing_status = _normalize_attendance_status(target_records.get(adm_no))
+            status_val = "Absent" if existing_status == "Absent" else "Present"
+            students_out.append({
+                "admissionNo": adm_no,
+                "rollNo": str(stu.get("rollNo") or ""),
+                "studentName": str(stu.get("studentName") or ""),
+                "gender": str(stu.get("gender") or "Male"),
+                "phone": str(stu.get("phone") or ""),
+                "guardianName": str(stu.get("guardianName") or ""),
+                "status": status_val,
+            })
+
+        return _no_store_json({
+            "grade": grade,
+            "section": section,
+            "date": date_str,
+            "dayType": day_info["dayType"],
+            "holidayReason": day_info["holidayReason"],
+            "isDefaultSunday": day_info["isDefaultSunday"],
+            "alreadyMarked": day_info["alreadyMarked"],
+            "lockedForTeacher": bool(day_info["alreadyMarked"]),
+            "markedByName": day_info["markedByName"],
+            "updatedAt": day_info["updatedAt"],
+            "schoolPhone": _resolve_school_phone(),
+            "students": students_out,
+        })
+
+    # POST: Upsert daily attendance roll call OR mark Holiday
+    data = request.get_json(silent=True) or {}
+    grade, section, access_err = _resolve_grade_section_for_user(
+        user, data.get("grade"), data.get("section"), default_grade="", default_section="A"
+    )
+    if access_err:
+        return jsonify(access_err[0]), access_err[1]
+    date_str = _normalize_attendance_date(data.get("date"))
+    day_type = str(data.get("dayType") or "working").strip().lower()
+    if day_type not in ("working", "holiday"):
+        return jsonify({"error": "Invalid dayType. Expected 'working' or 'holiday'."}), 400
+
+    if not grade or not section or not date_str:
+        return jsonify({"error": "Valid grade, section, and date (YYYY-MM-DD) are required."}), 400
+
+    try:
+        existing_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    existing_day_info = _resolve_date_day_status(existing_attendance, grade, section, date_str)
+    if role == "teacher" and existing_day_info["alreadyMarked"]:
+        return jsonify({
+            "error": "Attendance for this date is already submitted and locked. Only the Principal can modify it."
+        }), 403
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    if day_type == "holiday":
+        holiday_reason = str(data.get("holidayReason") or "").strip() or "School Holiday"
+        apply_all = bool(data.get("applyAllClasses") or data.get("applyToAllClasses"))
+
+        target_pairs = {(grade, section)}
+        if apply_all and role == "principal":
+            try:
+                all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+            except RuntimeError as e:
+                return jsonify({"error": str(e)}), 500
+            for stu in all_students:
+                stu_g = _normalize_erp_grade(stu.get("grade"))
+                stu_s = _normalize_erp_section(stu.get("section"))
+                if stu_g and stu_s:
+                    target_pairs.add((stu_g, stu_s))
+
+        docs_to_save = {}
+        for g_item, s_item in target_pairs:
+            doc_id = _attendance_doc_id(date_str, g_item, s_item)
+            docs_to_save[doc_id] = {
+                "id": doc_id,
+                "grade": g_item,
+                "section": s_item,
+                "date": date_str,
+                "dayType": "holiday",
+                "holidayReason": holiday_reason,
+                "records": {},
+                "markedBy": user.get("username", ""),
+                "markedByName": user.get("name", user.get("username", "")),
+                "updatedAt": now_iso,
+            }
+
+        try:
+            _batch_save_erp_docs("erp_attendance", ERP_ATTENDANCE_TMP_FILE, docs_to_save)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+
+        _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{date_str}")
+        _log_audit_event(
+            "HOLIDAY_SAVE",
+            user,
+            target=f"{grade} - Sec {section} ({date_str})",
+            details={"holidayReason": holiday_reason, "classesUpdated": len(docs_to_save)},
+        )
+        return _no_store_json({
+            "ok": True,
+            "dayType": "holiday",
+            "holidayReason": holiday_reason,
+            "classesUpdated": len(docs_to_save),
+        })
+
+    raw_records = data.get("records")
+    if not isinstance(raw_records, dict) or not raw_records:
+        return jsonify({"error": "records dictionary mapping admissionNo -> status is required."}), 400
+
+    normalized_records = {}
+    for adm_key, raw_st in raw_records.items():
+        adm_no = str(adm_key or "").strip().upper()
+        if raw_st not in ("Present", "Absent"):
+            return jsonify({"error": f"Invalid attendance status '{raw_st}'. Expected Present or Absent."}), 400
+        if adm_no:
+            normalized_records[adm_no] = raw_st
+
+    if not normalized_records:
+        return jsonify({"error": "At least one valid attendance record is required."}), 400
+
+    doc_id = _attendance_doc_id(date_str, grade, section)
+    attendance_doc = {
+        "id": doc_id,
+        "grade": grade,
+        "section": section,
+        "date": date_str,
+        "dayType": "working",
+        "holidayReason": "",
+        "records": normalized_records,
+        "markedBy": user.get("username", ""),
+        "markedByName": user.get("name", user.get("username", "")),
+        "updatedAt": now_iso,
+    }
+    try:
+        _save_erp_doc("erp_attendance", ERP_ATTENDANCE_TMP_FILE, doc_id, attendance_doc)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    present_count = sum(1 for v in normalized_records.values() if v == "Present")
+    absent_count = sum(1 for v in normalized_records.values() if v == "Absent")
+
+    _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{date_str}")
+    _log_audit_event(
+        "ATTENDANCE_SAVE",
+        user,
+        target=f"{grade} - Sec {section} ({date_str})",
+        details={"total": len(normalized_records), "present": present_count, "absent": absent_count},
+    )
+    return _no_store_json({
+        "ok": True,
+        "dayType": "working",
+        "summary": {
+            "total": len(normalized_records),
+            "present": present_count,
+            "absent": absent_count,
+        },
+    })
+
+
+@app.route("/api/erp/attendance/summary", methods=["GET"])
+def erp_attendance_summary_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    _ensure_erp_seeded()
+
+    grade, section, access_err = _resolve_grade_section_for_user(
+        user, request.args.get("grade"), request.args.get("section")
+    )
+    if access_err:
+        return jsonify(access_err[0]), access_err[1]
+    raw_month = str(request.args.get("month") or "").strip()
+
+    if not grade or not section:
+        return jsonify({"error": "Valid grade and section are required."}), 400
+
+    if raw_month.lower() == "all":
+        month_str = "all"
+    else:
+        month_str = _normalize_attendance_month(raw_month)
+        if not month_str:
+            return jsonify({"error": "Invalid month format. Expected YYYY-MM or 'all'."}), 400
+
+    try:
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    class_students = [
+        s for s in all_students
+        if s.get("grade") == grade
+        and str(s.get("section") or "A").upper() == section
+        and s.get("status", "Active") == "Active"
+    ]
+
+    class_docs = [
+        d for d in all_attendance
+        if d.get("grade") == grade
+        and str(d.get("section") or "A").upper() == section
+        and (month_str == "all" or str(d.get("date") or "").startswith(month_str))
+    ]
+    working_docs = [doc for doc in class_docs if not _is_holiday_doc(doc)]
+    holiday_docs = [doc for doc in class_docs if _is_holiday_doc(doc)]
+
+    students_summary = []
+    for stu in class_students:
+        adm_no = str(stu.get("admissionNo") or "").strip().upper()
+        statuses = []
+        for doc in working_docs:
+            st = _normalize_attendance_status((doc.get("records") or {}).get(adm_no))
+            if st:
+                statuses.append(st)
+        stats = _compute_attendance_counts(statuses, holidays_count=len(holiday_docs))
+        students_summary.append({
+            "admissionNo": adm_no,
+            "rollNo": str(stu.get("rollNo") or ""),
+            "studentName": str(stu.get("studentName") or ""),
+            **stats,
+        })
+
+    return _no_store_json({
+        "grade": grade,
+        "section": section,
+        "month": month_str,
+        "workingDays": len(working_docs),
+        "holidaysCount": len(holiday_docs),
+        "students": students_summary,
+    })
+
+
+@app.route("/api/erp/attendance/student/<path:admission_no>", methods=["GET"])
+def erp_student_attendance_route(admission_no):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    role = user.get("role")
+    target_adm = str(admission_no or "").strip().upper()
+    if not target_adm:
+        return jsonify({"error": "admissionNo is required."}), 400
+
+    if role == "parent":
+        if _normalize_admission_no_token(target_adm) != _normalize_admission_no_token(user.get("admissionNo")):
+            return jsonify({"error": "Forbidden"}), 403
+    elif role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, target_adm)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+    if role == "teacher":
+        access_err = _check_teacher_class_access(user, student.get("grade"), student.get("section"))
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+    target_adm = str(student.get("admissionNo") or target_adm).strip().upper()
+
+    month_str = _normalize_attendance_month(request.args.get("month"))
+    if not month_str:
+        return jsonify({"error": "Invalid month format. Expected YYYY-MM."}), 400
+
+    stu_grade = student.get("grade", "")
+    stu_section = str(student.get("section") or "A").upper()
+
+    docs_by_date = {}
+    for doc in all_attendance:
+        date_val = str(doc.get("date") or "").strip()
+        if not date_val:
+            continue
+        recs = doc.get("records") or {}
+        same_class = doc.get("grade") == stu_grade and str(doc.get("section") or "A").upper() == stu_section
+        if same_class or target_adm in recs:
+            docs_by_date[date_val] = doc
+
+    all_logs = []
+    working_statuses = []
+    holiday_dates = set()
+    month_working_statuses = []
+    month_holiday_dates = set()
+
+    for date_val in sorted(docs_by_date.keys(), reverse=True):
+        doc = docs_by_date[date_val]
+        if _is_holiday_doc(doc):
+            reason = str(doc.get("holidayReason") or "Holiday")
+            holiday_dates.add(date_val)
+            if date_val.startswith(month_str):
+                month_holiday_dates.add(date_val)
+            all_logs.append({"date": date_val, "status": "Holiday", "holidayReason": reason})
+            continue
+
+        st = _normalize_attendance_status((doc.get("records") or {}).get(target_adm))
+        if st:
+            working_statuses.append(st)
+            if date_val.startswith(month_str):
+                month_working_statuses.append(st)
+            all_logs.append({"date": date_val, "status": st})
+
+    academic_stats = _compute_attendance_counts(working_statuses, holidays_count=len(holiday_dates))
+    month_stats = _compute_attendance_counts(month_working_statuses, holidays_count=len(month_holiday_dates))
+
+    today_ist = _ist_today_str()
+    today_info = _resolve_date_day_status(all_attendance, stu_grade, stu_section, today_ist)
+    if today_info["isHoliday"]:
+        today_status = "Holiday"
+        today_holiday_reason = today_info["holidayReason"]
+    elif today_info["doc"] is not None:
+        today_st = _normalize_attendance_status((today_info["doc"].get("records") or {}).get(target_adm))
+        today_status = today_st or "Pending"
+        today_holiday_reason = ""
+    else:
+        today_status = "Pending"
+        today_holiday_reason = ""
+
+    return _no_store_json({
+        "academicYear": academic_stats,
+        "month": {
+            "month": month_str,
+            **month_stats,
+        },
+        "todayStatus": today_status,
+        "todayHolidayReason": today_holiday_reason,
+        "todayDate": today_ist,
+        "recentLogs": all_logs[:30],
+    })
+
+
+# --- ERP Phase 3A: Fee Ledger & Printable Digital Receipts (erp_fees) ---
+
+def _build_student_fee_view(student, fee_doc=None):
+    adm_no = str(student.get("admissionNo") or "").strip().upper()
+    grade = str(student.get("grade") or "")
+    section = str(student.get("section") or "A")
+    is_iit = is_iit_eligible(grade, section)
+    doc = dict(fee_doc or {})
+    try:
+        total_fee = round(max(0.0, float(doc.get("totalFee") or 0)), 2)
+    except (TypeError, ValueError):
+        total_fee = 0.0
+    try:
+        raw_iit_fee = round(max(0.0, float(doc.get("iitFee") or 0)), 2)
+    except (TypeError, ValueError):
+        raw_iit_fee = 0.0
+    effective_iit_fee = raw_iit_fee if is_iit else 0.0
+    try:
+        concession = round(max(0.0, float(doc.get("concession") or 0)), 2)
+    except (TypeError, ValueError):
+        concession = 0.0
+
+    raw_payments = doc.get("payments")
+    payments = []
+    if isinstance(raw_payments, list):
+        for p in raw_payments:
+            if isinstance(p, dict):
+                payments.append(p)
+    payments.sort(
+        key=lambda p: (str(p.get("date") or p.get("paymentDate") or ""), str(p.get("recordedAt") or "")),
+        reverse=True,
+    )
+
+    gross_total = round(total_fee + effective_iit_fee, 2)
+    net_fee = round(max(0.0, gross_total - concession), 2)
+    paid_amount = round(sum(float(p.get("amount") or 0) for p in payments), 2)
+    balance_due = round(max(0.0, net_fee - paid_amount), 2)
+
+    iit_paid = round(
+        sum(
+            float(p.get("amount") or 0)
+            for p in payments
+            if str(p.get("feeHead") or "").strip() == "IIT Fee"
+        ),
+        2,
+    )
+    regular_paid = round(max(0.0, paid_amount - iit_paid), 2)
+    regular_net = round(max(0.0, total_fee - concession), 2)
+    leftover_concession = round(max(0.0, concession - total_fee), 2)
+    iit_net = round(max(0.0, effective_iit_fee - leftover_concession), 2)
+    regular_balance_due = round(max(0.0, regular_net - regular_paid), 2)
+    iit_balance_due = round(max(0.0, iit_net - iit_paid), 2)
+
+    return {
+        "admissionNo": adm_no,
+        "rollNo": str(student.get("rollNo") or ""),
+        "studentName": str(student.get("studentName") or ""),
+        "grade": grade,
+        "section": section,
+        "guardianName": str(student.get("guardianName") or ""),
+        "isIit": is_iit,
+        "totalFee": total_fee,
+        "iitFee": effective_iit_fee,
+        "concession": concession,
+        "grossTotal": gross_total,
+        "netFee": net_fee,
+        "paidAmount": paid_amount,
+        "balanceDue": balance_due,
+        "iitPaid": iit_paid,
+        "iitBalanceDue": iit_balance_due,
+        "regularPaid": regular_paid,
+        "regularBalanceDue": regular_balance_due,
+        "payments": payments,
+        "updatedAt": str(doc.get("updatedAt") or ""),
+    }
+
+
+def _generate_receipt_no(existing_fees_docs):
+    max_seq = 1000
+    for doc in existing_fees_docs:
+        for p in doc.get("payments") or []:
+            rcp = str(p.get("receiptNo") or "")
+            m = re.match(r"^VBHS-RCP-\d{4}-(\d+)$", rcp)
+            if m:
+                max_seq = max(max_seq, int(m.group(1)))
+    year_str = _ist_today_str()[:4]
+    return f"VBHS-RCP-{year_str}-{max_seq + 1:04d}"
+
+
+@app.route("/api/erp/fees", methods=["GET"])
+def erp_fees_collection_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    _ensure_erp_seeded()
+    try:
+        students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    fee_by_adm = {
+        _normalize_admission_no_token(d.get("admissionNo") or d.get("id")): d
+        for d in fee_docs
+    }
+
+    raw_grade = str(request.args.get("grade") or "").strip()
+    grade_filter = (_normalize_erp_grade(raw_grade) or raw_grade) if (raw_grade and raw_grade.lower() != "all") else ""
+    raw_section = str(request.args.get("section") or "").strip().upper()
+    section_filter = _normalize_erp_section(raw_section) if (raw_section and raw_section != "ALL") else ""
+    q = str(request.args.get("q") or "").strip().lower()
+
+    if role == "teacher":
+        t_grade = str(user.get("assignedGrade") or "").strip()
+        t_section = str(user.get("assignedSection") or "").strip().upper()
+        has_req_grade = bool(grade_filter and grade_filter.lower() != "all")
+        has_req_section = bool(section_filter and section_filter.upper() != "ALL")
+        req_grade = grade_filter if has_req_grade else ("" if t_grade.upper() == "ALL" else t_grade)
+        req_section = section_filter if has_req_section else ("" if t_section == "ALL" else t_section)
+        access_err = _check_teacher_class_access(
+            user,
+            req_grade or ("Class 9" if t_grade.upper() == "ALL" else t_grade),
+            req_section or ("A" if t_section == "ALL" else t_section),
+        )
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+        grade_filter = req_grade
+        section_filter = req_section
+
+    student_ledgers = []
+    total_expected = 0.0
+    total_collected = 0.0
+    total_pending = 0.0
+
+    for stu in students:
+        if stu.get("status", "Active") != "Active":
+            continue
+        if role == "teacher" and _check_teacher_class_access(user, stu.get("grade"), stu.get("section")):
+            continue
+        if grade_filter and stu.get("grade") != grade_filter:
+            continue
+        if section_filter and str(stu.get("section") or "A").upper() != section_filter:
+            continue
+
+        adm_token = _normalize_admission_no_token(stu.get("admissionNo"))
+        view = _build_student_fee_view(stu, fee_by_adm.get(adm_token))
+
+        if q:
+            hay = f"{view['admissionNo']} {view['studentName']} {view['grade']}".lower()
+            if q not in hay:
+                continue
+
+        total_expected += view["netFee"]
+        total_collected += view["paidAmount"]
+        total_pending += view["balanceDue"]
+        student_ledgers.append(view)
+
+    return _no_store_json({
+        "students": student_ledgers,
+        "totals": {
+            "totalExpected": round(total_expected, 2),
+            "totalCollected": round(total_collected, 2),
+            "totalPending": round(total_pending, 2),
+        },
+    })
+
+
+@app.route("/api/erp/fees/structure", methods=["POST"])
+def erp_fees_structure_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only Principal / Admin can configure fee structures."}), 403
+
+    data = request.get_json(silent=True) or {}
+    try:
+        total_fee = round(float(data.get("totalFee") if data.get("totalFee") is not None else 0), 2)
+        iit_fee = round(float(data.get("iitFee") if data.get("iitFee") is not None else 0), 2)
+        concession = round(float(data.get("concession") if data.get("concession") is not None else 0), 2)
+        if total_fee < 0 or iit_fee < 0 or concession < 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "totalFee, iitFee, and concession must be non-negative numbers."}), 400
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    fee_by_adm = {
+        _normalize_admission_no_token(d.get("admissionNo") or d.get("id")): d
+        for d in fee_docs
+    }
+
+    apply_to_class = bool(data.get("applyToClass"))
+    target_students = []
+
+    if apply_to_class:
+        grade = _normalize_erp_grade(data.get("grade"))
+        raw_section = str(data.get("section") or "").strip().upper()
+        section = _normalize_erp_section(raw_section) if (raw_section and raw_section != "ALL") else "ALL"
+        if not grade:
+            return jsonify({"error": "Valid grade is required when applying fee to a class."}), 400
+        for stu in students:
+            if stu.get("status", "Active") != "Active" or stu.get("grade") != grade:
+                continue
+            if section != "ALL" and str(stu.get("section") or "A").upper() != section:
+                continue
+            target_students.append(stu)
+    else:
+        adm_input = str(data.get("admissionNo") or "").strip()
+        if not adm_input:
+            return jsonify({"error": "admissionNo is required."}), 400
+        stu = _find_student_by_admission_no(students, adm_input)
+        if not stu:
+            return jsonify({"error": "Student record not found."}), 404
+        target_students.append(stu)
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    to_save = {}
+    for stu in target_students:
+        adm_no = str(stu.get("admissionNo") or "").strip().upper()
+        stu_grade = str(stu.get("grade") or "")
+        stu_section = str(stu.get("section") or "A")
+        doc_id = _safe_student_doc_id(adm_no)
+        existing = dict(fee_by_adm.get(_normalize_admission_no_token(adm_no)) or {})
+        doc = {
+            "id": doc_id,
+            "admissionNo": adm_no,
+            "studentName": str(stu.get("studentName") or ""),
+            "grade": stu_grade,
+            "section": stu_section,
+            "totalFee": total_fee,
+            "iitFee": iit_fee if is_iit_eligible(stu_grade, stu_section) else 0.0,
+            "concession": concession,
+            "payments": list(existing.get("payments") or []),
+            "updatedAt": now_iso,
+        }
+        to_save[doc_id] = doc
+
+    if to_save:
+        try:
+            _batch_save_erp_docs("erp_fees", ERP_FEES_TMP_FILE, to_save)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+        _log_audit_event(
+            "FEE_STRUCTURE_UPDATE",
+            user,
+            target=f"{data.get('grade', '')} {data.get('section', '')}".strip() if apply_to_class else str(data.get("admissionNo") or ""),
+            details={
+                "applyToClass": apply_to_class,
+                "updatedCount": len(to_save),
+                "totalFee": total_fee,
+                "iitFee": iit_fee,
+                "concession": concession,
+            },
+        )
+
+    return _no_store_json({"ok": True, "updatedCount": len(to_save)})
+
+
+@app.route("/api/erp/fees/payment", methods=["POST"])
+def erp_fees_payment_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only the Principal can collect fees."}), 403
+
+    data = request.get_json(silent=True) or {}
+    adm_input = str(data.get("admissionNo") or "").strip()
+    if not adm_input:
+        return jsonify({"error": "admissionNo is required."}), 400
+
+    try:
+        amount = round(float(data.get("amount") or 0), 2)
+        if amount <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "Payment amount must be greater than 0."}), 400
+
+    pay_date = _normalize_attendance_date(data.get("date"))
+    if not pay_date:
+        return jsonify({"error": "Valid payment date (YYYY-MM-DD) is required."}), 400
+
+    fee_head = str(data.get("feeHead") or "Tuition Fee").strip() or "Tuition Fee"
+    payment_mode = str(data.get("paymentMode") or "Cash").strip() or "Cash"
+    remarks = str(data.get("remarks") or "").strip()
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, adm_input)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+
+    stu_is_iit = is_iit_eligible(student.get("grade"), student.get("section"))
+    if fee_head == "IIT Fee" and not stu_is_iit:
+        return jsonify({"error": "IIT Fee is only applicable for Class 6 to Class 9 Section D."}), 400
+
+    adm_no = str(student.get("admissionNo") or "").strip().upper()
+    adm_token = _normalize_admission_no_token(adm_no)
+    existing = dict(
+        next(
+            (d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_token),
+            {},
+        )
+    )
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    receipt_no = _generate_receipt_no(fee_docs)
+    payment = {
+        "receiptNo": receipt_no,
+        "date": pay_date,
+        "amount": amount,
+        "feeHead": fee_head,
+        "paymentMode": payment_mode,
+        "remarks": remarks,
+        "recordedBy": user.get("username", ""),
+        "recordedAt": now_iso,
+    }
+
+    payments = list(existing.get("payments") or [])
+    payments.insert(0, payment)
+    doc_id = _safe_student_doc_id(adm_no)
+    doc = {
+        "id": doc_id,
+        "admissionNo": adm_no,
+        "studentName": str(student.get("studentName") or ""),
+        "grade": str(student.get("grade") or ""),
+        "section": str(student.get("section") or "A"),
+        "totalFee": float(existing.get("totalFee") or 0),
+        "iitFee": round(max(0.0, float(existing.get("iitFee") or 0)), 2) if stu_is_iit else 0.0,
+        "concession": float(existing.get("concession") or 0),
+        "payments": payments,
+        "updatedAt": now_iso,
+    }
+
+    try:
+        saved_doc = _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    ledger = _build_student_fee_view(student, saved_doc)
+    _log_audit_event(
+        "FEE_COLLECT",
+        user,
+        target=adm_no,
+        details={
+            "receiptNo": receipt_no,
+            "amount": amount,
+            "feeHead": fee_head,
+            "paymentMode": payment_mode,
+            "date": pay_date,
+        },
+    )
+    return _no_store_json({"ok": True, "payment": payment, "ledger": ledger}, status=201)
+
+
+@app.route("/api/erp/fees/payment/<path:admission_no>/<receipt_no>", methods=["PUT", "DELETE"])
+def erp_fees_payment_item_route(admission_no, receipt_no):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+    if user.get("role") != "principal":
+        return jsonify({"error": "Only Principal / Admin can edit or delete fee receipts."}), 403
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, admission_no)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+
+    adm_no = str(student.get("admissionNo") or "").strip().upper()
+    adm_norm = _normalize_adm(adm_no)
+    adm_token = _normalize_admission_no_token(adm_no)
+    existing = next(
+        (
+            d for d in fee_docs
+            if _normalize_adm(d.get("admissionNo") or d.get("id")) == adm_norm
+            or _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_token
+        ),
+        None,
+    )
+    if not existing:
+        return jsonify({"error": "Fee ledger not found for student."}), 404
+
+    target_rcp = str(receipt_no or "").strip().upper()
+    payments = [dict(p) for p in (existing.get("payments") or []) if isinstance(p, dict)]
+    match_idx = next(
+        (
+            i for i, p in enumerate(payments)
+            if str(p.get("receiptNo") or "").strip().upper() == target_rcp
+        ),
+        None,
+    )
+    if match_idx is None:
+        return jsonify({"error": "Fee receipt not found."}), 404
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    updated_payment = None
+
+    if request.method == "DELETE":
+        payments.pop(match_idx)
+    else:
+        data = request.get_json(silent=True) or {}
+        current_pay = payments[match_idx]
+
+        raw_amount = data.get("amount") if "amount" in data else current_pay.get("amount")
+        try:
+            amount = round(float(raw_amount or 0), 2)
+            if amount <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return jsonify({"error": "Payment amount must be greater than 0."}), 400
+
+        raw_date = data.get("date") if "date" in data else current_pay.get("date")
+        pay_date = _normalize_attendance_date(raw_date)
+        if not pay_date:
+            return jsonify({"error": "Valid payment date (YYYY-MM-DD) is required."}), 400
+
+        fee_head = (
+            str(data.get("feeHead") if "feeHead" in data else current_pay.get("feeHead") or "Tuition Fee").strip()
+            or "Tuition Fee"
+        )
+        if fee_head == "IIT Fee" and not is_iit_eligible(student.get("grade"), student.get("section")):
+            return jsonify({"error": "IIT Fee is only applicable for Class 6 to Class 9 Section D."}), 400
+        payment_mode = (
+            str(data.get("paymentMode") if "paymentMode" in data else current_pay.get("paymentMode") or "Cash").strip()
+            or "Cash"
+        )
+        remarks = str(data.get("remarks") if "remarks" in data else current_pay.get("remarks") or "").strip()
+
+        updated_payment = {
+            **current_pay,
+            "receiptNo": current_pay.get("receiptNo") or target_rcp,
+            "amount": amount,
+            "feeHead": fee_head,
+            "paymentMode": payment_mode,
+            "date": pay_date,
+            "remarks": remarks,
+            "updatedBy": user.get("username", ""),
+            "updatedAt": now_iso,
+        }
+        payments[match_idx] = updated_payment
+
+    stu_is_iit = is_iit_eligible(student.get("grade"), student.get("section"))
+    doc_id = str(existing.get("id") or _safe_student_doc_id(adm_no))
+    doc = {
+        "id": doc_id,
+        "admissionNo": adm_no,
+        "studentName": str(student.get("studentName") or existing.get("studentName") or ""),
+        "grade": str(student.get("grade") or existing.get("grade") or ""),
+        "section": str(student.get("section") or existing.get("section") or "A"),
+        "totalFee": float(existing.get("totalFee") or 0),
+        "iitFee": round(max(0.0, float(existing.get("iitFee") or 0)), 2) if stu_is_iit else 0.0,
+        "concession": float(existing.get("concession") or 0),
+        "payments": payments,
+        "updatedAt": now_iso,
+    }
+
+    try:
+        saved_doc = _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    ledger = _build_student_fee_view(student, saved_doc)
+    _log_audit_event(
+        "FEE_RECEIPT_DELETE" if request.method == "DELETE" else "FEE_RECEIPT_EDIT",
+        user,
+        target=f"{adm_no}/{target_rcp}",
+        details=updated_payment if updated_payment is not None else {"receiptNo": target_rcp},
+    )
+    payload = {"ok": True, "ledger": ledger}
+    if updated_payment is not None:
+        payload["payment"] = updated_payment
+    return _no_store_json(payload)
+
+
+@app.route("/api/erp/fees/student/<path:admission_no>", methods=["GET"])
+def erp_student_fee_route(admission_no):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    role = user.get("role")
+    if role == "parent":
+        if (
+            _normalize_adm(admission_no) != _normalize_adm(user.get("admissionNo"))
+            and _normalize_admission_no_token(admission_no) != _normalize_admission_no_token(user.get("admissionNo"))
+        ):
+            return jsonify({"error": "Forbidden"}), 403
+    elif role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, admission_no)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+
+    if role == "teacher":
+        access_err = _check_teacher_class_access(user, student.get("grade"), student.get("section"))
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+
+    adm_token = _normalize_admission_no_token(student.get("admissionNo"))
+    existing = next(
+        (d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_token),
+        None,
+    )
+    view = _build_student_fee_view(student, existing)
+    return _no_store_json({
+        "student": {
+            "admissionNo": view["admissionNo"],
+            "studentName": view["studentName"],
+            "grade": view["grade"],
+            "section": view["section"],
+            "rollNo": view["rollNo"],
+            "guardianName": view["guardianName"],
+            "isIit": view["isIit"],
+        },
+        "isIit": view["isIit"],
+        "totalFee": view["totalFee"],
+        "iitFee": view["iitFee"],
+        "concession": view["concession"],
+        "grossTotal": view["grossTotal"],
+        "netFee": view["netFee"],
+        "paidAmount": view["paidAmount"],
+        "balanceDue": view["balanceDue"],
+        "iitPaid": view["iitPaid"],
+        "iitBalanceDue": view["iitBalanceDue"],
+        "regularPaid": view["regularPaid"],
+        "regularBalanceDue": view["regularBalanceDue"],
+        "payments": view["payments"],
+    })
+
+
+# --- ERP Phase 3B: LEAP-Style Exam Marks & Generated Student Progress Card (erp_exams) ---
+
+DEFAULT_EXAM_NAMES = ["FA-1", "FA-2", "SA-1", "FA-3", "FA-4", "SA-2"]
+BASE_EXAM_SUBJECTS = [
+    "Telugu",
+    "Hindi",
+    "English",
+    "Mathematics",
+    "Physics",
+    "Biology",
+    "Social Studies",
+    "Computer",
+]
+SMALL_SA_SUBJECTS = ("Physics", "Biology")
+
+
+def _calculate_grade(percentage):
+    if percentage >= 91:
+        return "A1"
+    if percentage >= 81:
+        return "A2"
+    if percentage >= 71:
+        return "B1"
+    if percentage >= 61:
+        return "B2"
+    if percentage >= 51:
+        return "C1"
+    if percentage >= 41:
+        return "C2"
+    if percentage >= 35:
+        return "D"
+    return "E"
+
+
+def _canonical_subject_name(raw_subject):
+    cleaned = str(raw_subject or "").strip()
+    lower_map = {s.lower(): s for s in BASE_EXAM_SUBJECTS}
+    lower_map["iit"] = "IIT"
+    return lower_map.get(cleaned.lower(), cleaned)
+
+
+def _get_subject_scheme(exam_name, grade, section, subject):
+    norm_grade = _normalize_erp_grade(grade) or str(grade or "").strip()
+    norm_section = _normalize_erp_section(section)
+    canon_subject = _canonical_subject_name(subject)
+    is_fa = str(exam_name or "").strip().upper().startswith("FA")
+
+    if canon_subject == "IIT":
+        eligible = is_iit_eligible(norm_grade, norm_section)
+        return {
+            "eligible": eligible,
+            "subject": "IIT",
+            "examMax": 75.0,
+            "internalMax": 0.0,
+            "totalMax": 75.0,
+            "hasInternals": False,
+            "error": "" if eligible else "IIT is only applicable for Class 6 to Class 9 Section D.",
+        }
+
+    if canon_subject not in BASE_EXAM_SUBJECTS:
+        return {
+            "eligible": False,
+            "subject": canon_subject,
+            "examMax": 0.0,
+            "internalMax": 0.0,
+            "totalMax": 0.0,
+            "hasInternals": False,
+            "error": f"Unsupported subject: {canon_subject}.",
+        }
+
+    if is_fa:
+        return {
+            "eligible": True,
+            "subject": canon_subject,
+            "examMax": 25.0,
+            "internalMax": 0.0,
+            "totalMax": 25.0,
+            "hasInternals": False,
+            "error": "",
+        }
+
+    if canon_subject in SMALL_SA_SUBJECTS:
+        return {
+            "eligible": True,
+            "subject": canon_subject,
+            "examMax": 40.0,
+            "internalMax": 10.0,
+            "totalMax": 50.0,
+            "hasInternals": True,
+            "error": "",
+        }
+
+    return {
+        "eligible": True,
+        "subject": canon_subject,
+        "examMax": 80.0,
+        "internalMax": 20.0,
+        "totalMax": 100.0,
+        "hasInternals": True,
+        "error": "",
+    }
+
+
+def _extract_subject_scores(raw_entry, scheme):
+    if not isinstance(raw_entry, dict):
+        return None, None, None, False
+    absent = bool(raw_entry.get("absent"))
+    if absent:
+        return None, None, None, True
+
+    has_internals = bool(scheme.get("hasInternals"))
+    exam_max = float(scheme.get("examMax") or 0)
+    internal_max = float(scheme.get("internalMax") or 0)
+
+    raw_exam = raw_entry.get("examScore")
+    raw_int = raw_entry.get("internalScore")
+    raw_score = raw_entry.get("score")
+
+    if raw_exam is not None:
+        exam_score = round(float(raw_exam), 1)
+        internal_score = round(float(raw_int if raw_int is not None else 0.0), 1)
+        total_score = round(exam_score + internal_score, 1)
+        return exam_score, internal_score, total_score, False
+
+    if raw_score is not None:
+        total_score = round(float(raw_score), 1)
+        if has_internals:
+            exam_score = round(min(total_score, exam_max), 1)
+            internal_score = round(min(internal_max, max(0.0, total_score - exam_score)), 1)
+            return exam_score, internal_score, total_score, False
+        return total_score, 0.0, total_score, False
+
+    return None, None, None, False
+
+
+def _exam_doc_id(exam_name, grade, section, subject):
+    return _safe_erp_doc_id(f"{exam_name}_{grade}_{section}_{subject}")
+
+
+def _get_eligible_subjects_for_class_section(grade, section):
+    subjects = list(BASE_EXAM_SUBJECTS)
+    if is_iit_eligible(grade, section):
+        subjects.append("IIT")
+    return subjects
+
+
+def _canonical_exam_name(raw_exam):
+    cleaned = str(raw_exam or "").strip()
+    if not cleaned:
+        return ""
+    for candidate in DEFAULT_EXAM_NAMES:
+        if candidate.lower() == cleaned.lower():
+            return candidate
+    return cleaned
+
+
+def _validate_mark_range(label, val, max_val):
+    if val < 0:
+        return f"{label} cannot be less than 0."
+    if val > max_val:
+        max_str = str(int(max_val)) if float(max_val).is_integer() else str(max_val)
+        return f"{label} cannot exceed {max_str}."
+    return None
+
+
+@app.route("/api/erp/exams/marks", methods=["GET", "POST"])
+def erp_exams_marks_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    _ensure_erp_seeded()
+
+    if request.method == "GET":
+        exam_name = str(request.args.get("examName") or "FA-1").strip() or "FA-1"
+        grade, section, access_err = _resolve_grade_section_for_user(
+            user, request.args.get("grade"), request.args.get("section")
+        )
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+        raw_subject = str(request.args.get("subject") or "Mathematics").strip() or "Mathematics"
+
+        if not grade or not section:
+            return jsonify({"error": "Valid grade and section are required."}), 400
+
+        scheme = _get_subject_scheme(exam_name, grade, section, raw_subject)
+        if not scheme["eligible"]:
+            return jsonify({"error": scheme["error"]}), 400
+
+        subject = scheme["subject"]
+
+        try:
+            all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+            all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+
+        class_students = [
+            s for s in all_students
+            if s.get("grade") == grade
+            and str(s.get("section") or "A").upper() == section
+            and s.get("status", "Active") == "Active"
+        ]
+
+        target_doc = next(
+            (
+                d for d in all_exams
+                if str(d.get("examName") or "").strip().lower() == exam_name.lower()
+                and d.get("grade") == grade
+                and str(d.get("section") or "A").upper() == section
+                and str(d.get("subject") or "").strip().lower() == subject.lower()
+            ),
+            None,
+        )
+
+        marks_map = (target_doc or {}).get("marks") or {}
+        students_out = []
+        for stu in class_students:
+            adm_no = str(stu.get("admissionNo") or "").strip().upper()
+            raw_entry = marks_map.get(adm_no)
+            exam_score, internal_score, total_score, absent = _extract_subject_scores(raw_entry, scheme)
+
+            students_out.append({
+                "admissionNo": adm_no,
+                "rollNo": str(stu.get("rollNo") or ""),
+                "studentName": str(stu.get("studentName") or ""),
+                "examScore": exam_score,
+                "internalScore": internal_score,
+                "score": total_score,
+                "absent": absent,
+            })
+
+        return _no_store_json({
+            "examName": exam_name,
+            "grade": grade,
+            "section": section,
+            "subject": subject,
+            "examMax": scheme["examMax"],
+            "internalMax": scheme["internalMax"],
+            "maxMarks": scheme["totalMax"],
+            "hasInternals": scheme["hasInternals"],
+            "alreadyEntered": bool(target_doc),
+            "enteredByName": (target_doc or {}).get("enteredByName", ""),
+            "updatedAt": (target_doc or {}).get("updatedAt", ""),
+            "students": students_out,
+        })
+
+    # POST: Save marks for (examName, grade, section, subject)
+    data = request.get_json(silent=True) or {}
+    exam_name = str(data.get("examName") or "").strip()
+    grade, section, access_err = _resolve_grade_section_for_user(
+        user, data.get("grade"), data.get("section"), default_grade="", default_section="A"
+    )
+    if access_err:
+        return jsonify(access_err[0]), access_err[1]
+    raw_subject = str(data.get("subject") or "").strip()
+
+    if not exam_name or not grade or not section or not raw_subject:
+        return jsonify({"error": "examName, grade, section, and subject are required."}), 400
+
+    scheme = _get_subject_scheme(exam_name, grade, section, raw_subject)
+    if not scheme["eligible"]:
+        return jsonify({"error": scheme["error"]}), 400
+
+    subject = scheme["subject"]
+    exam_max = scheme["examMax"]
+    internal_max = scheme["internalMax"]
+    total_max = scheme["totalMax"]
+    has_internals = scheme["hasInternals"]
+
+    raw_entries = data.get("entries")
+    if isinstance(raw_entries, dict):
+        entries_iter = [
+            {"admissionNo": k, **(v if isinstance(v, dict) else {})}
+            for k, v in raw_entries.items()
+        ]
+    elif isinstance(raw_entries, list):
+        entries_iter = raw_entries
+    else:
+        return jsonify({"error": "entries list is required."}), 400
+
+    normalized_marks = {}
+    for item in entries_iter:
+        if not isinstance(item, dict):
+            continue
+        adm_no = _normalize_adm(item.get("admissionNo"))
+        if not adm_no:
+            continue
+        absent = bool(item.get("absent"))
+        if absent:
+            normalized_marks[adm_no] = {
+                "examScore": None,
+                "internalScore": None,
+                "score": None,
+                "absent": True,
+            }
+            continue
+
+        if has_internals:
+            raw_exam_score = item.get("examScore")
+            raw_internal_score = item.get("internalScore")
+            exam_blank = raw_exam_score is None or str(raw_exam_score).strip() == ""
+            int_blank = raw_internal_score is None or str(raw_internal_score).strip() == ""
+            if exam_blank and int_blank:
+                continue
+            try:
+                exam_val = round(float(0.0 if exam_blank else raw_exam_score), 1)
+                internal_val = round(float(0.0 if int_blank else raw_internal_score), 1)
+            except (TypeError, ValueError):
+                return jsonify({"error": f"Invalid exam/internal marks for {adm_no}."}), 400
+            err_exam = _validate_mark_range(f"{subject} Exam marks for {adm_no}", exam_val, exam_max)
+            if err_exam:
+                return jsonify({"error": err_exam}), 400
+            err_int = _validate_mark_range(f"{subject} Internal marks for {adm_no}", internal_val, internal_max)
+            if err_int:
+                return jsonify({"error": err_int}), 400
+            total_val = round(exam_val + internal_val, 1)
+            normalized_marks[adm_no] = {
+                "examScore": exam_val,
+                "internalScore": internal_val,
+                "score": total_val,
+                "absent": False,
+            }
+        else:
+            raw_score = item.get("score")
+            if raw_score is None or str(raw_score).strip() == "":
+                raw_score = item.get("examScore")
+            if raw_score is None or str(raw_score).strip() == "":
+                continue
+            try:
+                score_val = round(float(raw_score), 1)
+            except (TypeError, ValueError):
+                return jsonify({"error": f"Invalid score for {adm_no}: {raw_score}"}), 400
+            err_score = _validate_mark_range(f"{subject} marks for {adm_no}", score_val, total_max)
+            if err_score:
+                return jsonify({"error": err_score}), 400
+            normalized_marks[adm_no] = {
+                "examScore": score_val,
+                "internalScore": 0.0,
+                "score": score_val,
+                "absent": False,
+            }
+
+    if not normalized_marks:
+        return jsonify({"error": "Enter marks or mark absent for at least one student."}), 400
+
+    try:
+        all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+    students_by_adm = {
+        _normalize_adm(s.get("admissionNo")): s
+        for s in all_students
+        if s.get("admissionNo")
+    }
+    for adm_no in normalized_marks.keys():
+        stu = students_by_adm.get(adm_no)
+        if not stu:
+            return jsonify({"error": f"Student {adm_no} not found."}), 404
+        scope_err = _verify_student_class_scope(user, stu, grade, section)
+        if scope_err:
+            return jsonify(scope_err[0]), scope_err[1]
+
+    doc_id = _exam_doc_id(exam_name, grade, section, subject)
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    exam_doc = {
+        "id": doc_id,
+        "examName": exam_name,
+        "grade": grade,
+        "section": section,
+        "subject": subject,
+        "examMax": exam_max,
+        "internalMax": internal_max,
+        "maxMarks": total_max,
+        "hasInternals": has_internals,
+        "marks": normalized_marks,
+        "enteredBy": user.get("username", ""),
+        "enteredByName": user.get("name", user.get("username", "")),
+        "updatedAt": now_iso,
+    }
+    try:
+        _save_erp_doc("erp_exams", ERP_EXAMS_TMP_FILE, doc_id, exam_doc)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    _log_audit_event(
+        "MARKS_SAVE",
+        user,
+        target=f"{exam_name} / {grade} - Sec {section} / {subject}",
+        details={"savedCount": len(normalized_marks)},
+    )
+    return _no_store_json({"ok": True, "savedCount": len(normalized_marks)})
+
+
+@app.route("/api/erp/exams/student-marks", methods=["GET", "POST"])
+def erp_exams_student_marks_route():
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    _ensure_erp_seeded()
+
+    if request.method == "GET":
+        exam_name = _canonical_exam_name(request.args.get("examName") or "FA-1") or "FA-1"
+        admission_no = str(request.args.get("admissionNo") or "").strip()
+        if not admission_no:
+            return jsonify({"error": "admissionNo is required."}), 400
+
+        try:
+            students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+            all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+        except RuntimeError as e:
+            return jsonify({"error": str(e)}), 500
+
+        student = _find_student_by_admission_no(students, admission_no)
+        if not student:
+            return jsonify({"error": "Student record not found."}), 404
+
+        target_adm = str(student.get("admissionNo") or "").strip().upper()
+        target_token = _normalize_admission_no_token(target_adm)
+        grade, section, _ = _resolve_grade_section_for_user(
+            user,
+            request.args.get("grade") or student.get("grade"),
+            request.args.get("section") or student.get("section") or "A",
+            default_grade="",
+            default_section="A",
+        )
+
+        scope_err = _verify_student_class_scope(user, student, grade, section)
+        if scope_err:
+            return jsonify(scope_err[0]), scope_err[1]
+
+        if not grade or not section:
+            return jsonify({"error": "Valid grade and section are required."}), 400
+
+        eligible_subjects = _get_eligible_subjects_for_class_section(grade, section)
+        subjects_out = []
+        for subj in eligible_subjects:
+            scheme = _get_subject_scheme(exam_name, grade, section, subj)
+            target_doc = next(
+                (
+                    d for d in all_exams
+                    if str(d.get("examName") or "").strip().lower() == exam_name.lower()
+                    and d.get("grade") == grade
+                    and str(d.get("section") or "A").upper() == section
+                    and str(d.get("subject") or "").strip().lower() == subj.lower()
+                ),
+                None,
+            )
+            marks_map = (target_doc or {}).get("marks") or {}
+            raw_entry = marks_map.get(target_adm)
+            if raw_entry is None:
+                for k, v in marks_map.items():
+                    if _normalize_admission_no_token(k) == target_token:
+                        raw_entry = v
+                        break
+
+            exam_score, internal_score, total_score, absent = _extract_subject_scores(raw_entry, scheme)
+            already_entered = bool(absent or total_score is not None)
+            subjects_out.append({
+                "subject": subj,
+                "examMax": scheme["examMax"],
+                "internalMax": scheme["internalMax"],
+                "maxMarks": scheme["totalMax"],
+                "hasInternals": scheme["hasInternals"],
+                "alreadyEntered": already_entered,
+                "examScore": exam_score,
+                "internalScore": internal_score,
+                "score": total_score,
+                "absent": absent,
+            })
+
+        return _no_store_json({
+            "examName": exam_name,
+            "grade": grade,
+            "section": section,
+            "student": {
+                "admissionNo": target_adm,
+                "rollNo": str(student.get("rollNo") or ""),
+                "studentName": str(student.get("studentName") or ""),
+            },
+            "subjects": subjects_out,
+        })
+
+    # POST: Upsert all eligible subjects for a single student in one exam
+    data = request.get_json(silent=True) or {}
+    exam_name = _canonical_exam_name(data.get("examName"))
+    admission_no = str(data.get("admissionNo") or "").strip()
+    raw_entries = data.get("entries")
+    if raw_entries is None:
+        raw_entries = data.get("subjects")
+
+    if not exam_name or not admission_no:
+        return jsonify({"error": "examName and admissionNo are required."}), 400
+    if not isinstance(raw_entries, list) or not raw_entries:
+        return jsonify({"error": "entries list is required."}), 400
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, admission_no)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+
+    target_adm = str(student.get("admissionNo") or "").strip().upper()
+    target_token = _normalize_admission_no_token(target_adm)
+    grade, section, _ = _resolve_grade_section_for_user(
+        user,
+        data.get("grade") or student.get("grade"),
+        data.get("section") or student.get("section") or "A",
+        default_grade="",
+        default_section="A",
+    )
+    scope_err = _verify_student_class_scope(user, student, grade, section)
+    if scope_err:
+        return jsonify(scope_err[0]), scope_err[1]
+    if not grade or not section:
+        return jsonify({"error": "Valid grade and section are required."}), 400
+
+    docs_index = {}
+    for d in all_exams:
+        key = (
+            str(d.get("examName") or "").strip().lower(),
+            d.get("grade"),
+            str(d.get("section") or "A").upper(),
+            str(d.get("subject") or "").strip().lower(),
+        )
+        docs_index[key] = d
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+    docs_to_save = {}
+    saved_count = 0
+    cleared_count = 0
+
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        raw_subj = str(item.get("subject") or "").strip()
+        if not raw_subj:
+            continue
+        scheme = _get_subject_scheme(exam_name, grade, section, raw_subj)
+        if not scheme["eligible"]:
+            return jsonify({"error": scheme["error"]}), 400
+
+        subject = scheme["subject"]
+        exam_max = scheme["examMax"]
+        internal_max = scheme["internalMax"]
+        total_max = scheme["totalMax"]
+        has_internals = scheme["hasInternals"]
+
+        absent = bool(item.get("absent"))
+        student_entry = None
+        is_blank = False
+
+        if absent:
+            student_entry = {
+                "examScore": None,
+                "internalScore": None,
+                "score": None,
+                "absent": True,
+            }
+        elif has_internals:
+            raw_exam_score = item.get("examScore")
+            raw_internal_score = item.get("internalScore")
+            exam_blank = raw_exam_score is None or str(raw_exam_score).strip() == ""
+            int_blank = raw_internal_score is None or str(raw_internal_score).strip() == ""
+            if exam_blank and int_blank:
+                is_blank = True
+            else:
+                try:
+                    exam_val = round(float(0.0 if exam_blank else raw_exam_score), 1)
+                    internal_val = round(float(0.0 if int_blank else raw_internal_score), 1)
+                except (TypeError, ValueError):
+                    return jsonify({"error": f"Invalid exam/internal marks for {subject}."}), 400
+                err_exam = _validate_mark_range(f"{subject} Exam marks", exam_val, exam_max)
+                if err_exam:
+                    return jsonify({"error": err_exam}), 400
+                err_int = _validate_mark_range(f"{subject} Internal marks", internal_val, internal_max)
+                if err_int:
+                    return jsonify({"error": err_int}), 400
+                student_entry = {
+                    "examScore": exam_val,
+                    "internalScore": internal_val,
+                    "score": round(exam_val + internal_val, 1),
+                    "absent": False,
+                }
+        else:
+            raw_score = item.get("score")
+            if raw_score is None or str(raw_score).strip() == "":
+                raw_score = item.get("examScore")
+            if raw_score is None or str(raw_score).strip() == "":
+                is_blank = True
+            else:
+                try:
+                    score_val = round(float(raw_score), 1)
+                except (TypeError, ValueError):
+                    return jsonify({"error": f"Invalid score for {subject}: {raw_score}"}), 400
+                err_score = _validate_mark_range(f"{subject} marks", score_val, total_max)
+                if err_score:
+                    return jsonify({"error": err_score}), 400
+                student_entry = {
+                    "examScore": score_val,
+                    "internalScore": 0.0,
+                    "score": score_val,
+                    "absent": False,
+                }
+
+        existing_doc = docs_index.get((exam_name.lower(), grade, section, subject.lower()))
+        marks_map = dict((existing_doc or {}).get("marks") or {})
+        matching_keys = [k for k in marks_map.keys() if _normalize_admission_no_token(k) == target_token]
+
+        if is_blank:
+            if not existing_doc or not matching_keys:
+                continue
+            for k in matching_keys:
+                marks_map.pop(k, None)
+            cleared_count += 1
+        else:
+            for k in matching_keys:
+                if k != target_adm:
+                    marks_map.pop(k, None)
+            marks_map[target_adm] = student_entry
+            saved_count += 1
+
+        doc_id = (existing_doc or {}).get("id") or _exam_doc_id(exam_name, grade, section, subject)
+        exam_doc = {
+            "id": doc_id,
+            "examName": exam_name,
+            "grade": grade,
+            "section": section,
+            "subject": subject,
+            "examMax": exam_max,
+            "internalMax": internal_max,
+            "maxMarks": total_max,
+            "hasInternals": has_internals,
+            "marks": marks_map,
+            "enteredBy": user.get("username", ""),
+            "enteredByName": user.get("name", user.get("username", "")),
+            "updatedAt": now_iso,
+        }
+        docs_to_save[doc_id] = exam_doc
+
+    if saved_count == 0 and cleared_count == 0:
+        return jsonify({"error": "Enter marks or mark absent for at least one subject."}), 400
+
+    try:
+        _batch_save_erp_docs("erp_exams", ERP_EXAMS_TMP_FILE, docs_to_save)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    _clear_erp_draft(user.get("username"), "marks", f"{exam_name}__{grade}__{section}__{target_adm}")
+    _log_audit_event(
+        "MARKS_SAVE",
+        user,
+        target=f"{exam_name} / {grade} - Sec {section} / {target_adm}",
+        details={"savedCount": saved_count, "clearedCount": cleared_count},
+    )
+    return _no_store_json({"ok": True, "savedCount": saved_count, "clearedCount": cleared_count})
+
+
+@app.route("/api/erp/exams/progress/<path:admission_no>", methods=["GET"])
+def erp_exams_progress_route(admission_no):
+    user = verify_erp_token()
+    if not user:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _ensure_erp_seeded()
+    role = user.get("role")
+    if role == "parent":
+        if (
+            _normalize_adm(admission_no) != _normalize_adm(user.get("admissionNo"))
+            and _normalize_admission_no_token(admission_no) != _normalize_admission_no_token(user.get("admissionNo"))
+        ):
+            return jsonify({"error": "Forbidden"}), 403
+    elif role not in ("principal", "teacher"):
+        return jsonify({"error": "Forbidden"}), 403
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 500
+
+    student = _find_student_by_admission_no(students, admission_no)
+    if not student:
+        return jsonify({"error": "Student record not found."}), 404
+
+    if role == "teacher":
+        access_err = _check_teacher_class_access(user, student.get("grade"), student.get("section"))
+        if access_err:
+            return jsonify(access_err[0]), access_err[1]
+
+    target_adm = str(student.get("admissionNo") or "").strip().upper()
+    target_token = _normalize_admission_no_token(target_adm)
+    stu_grade = str(student.get("grade") or "")
+    stu_section = str(student.get("section") or "A").upper()
+    requested_exam = _canonical_exam_name(request.args.get("examName"))
+
+    exams_by_name = {}
+    for doc in all_exams:
+        same_class = (
+            doc.get("grade") == stu_grade
+            and str(doc.get("section") or "A").upper() == stu_section
+        )
+        marks_map = doc.get("marks") or {}
+        entry = marks_map.get(target_adm)
+        if entry is None:
+            for k, v in marks_map.items():
+                if _normalize_admission_no_token(k) == target_token:
+                    entry = v
+                    break
+        if not same_class or not isinstance(entry, dict):
+            continue
+
+        exam_name = str(doc.get("examName") or "Exam").strip()
+        raw_subject = str(doc.get("subject") or "").strip()
+        scheme = _get_subject_scheme(exam_name, stu_grade, stu_section, raw_subject)
+        if not scheme["eligible"]:
+            continue
+
+        subject = scheme["subject"]
+        exam_score, internal_score, total_score, absent = _extract_subject_scores(entry, scheme)
+        if not absent and total_score is None:
+            continue
+
+        total_max = scheme["totalMax"]
+        pct = round((total_score / total_max) * 100, 1) if (total_score is not None and total_max > 0) else 0.0
+        grade_letter = "AB" if absent else _calculate_grade(pct)
+        passed = False if absent else (pct >= 35.0)
+
+        bucket = exams_by_name.setdefault(exam_name, {
+            "examName": exam_name,
+            "subjects": [],
+            "totalObtained": 0.0,
+            "totalMax": 0.0,
+            "allPassed": True,
+        })
+        bucket["subjects"].append({
+            "subject": subject,
+            "examMax": scheme["examMax"],
+            "internalMax": scheme["internalMax"],
+            "maxMarks": total_max,
+            "hasInternals": scheme["hasInternals"],
+            "examScore": exam_score,
+            "internalScore": internal_score,
+            "score": total_score,
+            "absent": absent,
+            "percentage": pct,
+            "grade": grade_letter,
+            "passed": passed,
+        })
+        bucket["totalMax"] += total_max
+        if total_score is not None:
+            bucket["totalObtained"] += total_score
+        if not passed:
+            bucket["allPassed"] = False
+
+    order_map = {name.lower(): idx for idx, name in enumerate(DEFAULT_EXAM_NAMES)}
+    subj_order = {s.lower(): idx for idx, s in enumerate(BASE_EXAM_SUBJECTS + ["IIT"])}
+
+    exams_out = []
+    for ename in sorted(exams_by_name.keys(), key=lambda n: (order_map.get(n.lower(), 99), n)):
+        b = exams_by_name[ename]
+        b["subjects"].sort(key=lambda s: (subj_order.get(s["subject"].lower(), 99), s["subject"]))
+        total_obt = round(b["totalObtained"], 1)
+        total_max = round(b["totalMax"], 1)
+        pct = round((total_obt / total_max) * 100, 1) if total_max > 0 else 0.0
+        subj_count = len(b["subjects"])
+        if subj_count == 0:
+            result_status = "PENDING"
+            overall_grade = "—"
+        else:
+            overall_grade = _calculate_grade(pct)
+            result_status = "PASS" if b["allPassed"] else "NEEDS IMPROVEMENT"
+
+        exams_out.append({
+            "examName": b["examName"],
+            "subjects": b["subjects"],
+            "totalObtained": total_obt,
+            "totalMax": total_max,
+            "percentage": pct,
+            "overallGrade": overall_grade,
+            "resultStatus": result_status,
+        })
+
+    available_exams = [e["examName"] for e in exams_out]
+    if requested_exam:
+        selected_exam = requested_exam
+    elif available_exams:
+        selected_exam = available_exams[-1]
+    else:
+        selected_exam = ""
+
+    return _no_store_json({
+        "student": {
+            "admissionNo": target_adm,
+            "studentName": str(student.get("studentName") or ""),
+            "grade": stu_grade,
+            "section": stu_section,
+            "rollNo": str(student.get("rollNo") or ""),
+            "guardianName": str(student.get("guardianName") or ""),
+            "phone": str(student.get("phone") or ""),
+        },
+        "selectedExam": selected_exam,
+        "availableExams": available_exams,
+        "exams": exams_out,
+    })
+
+
 @app.route("/download-apk", methods=["GET"])
+@app.route("/api/download-apk", methods=["GET"])
 def download_apk():
-    apk_path = os.path.join(os.path.dirname(BASE_DIR), "mobile_app", "Vijaya_Bharathi_Admin.apk")
-    if os.path.exists(apk_path):
-        return send_file(apk_path, as_attachment=True, download_name="Vijaya_Bharathi_Admin.apk")
+    candidate_paths = [
+        os.path.join(os.path.dirname(BASE_DIR), "apk", "VijayaBharathiERP.apk"),
+        os.path.join(BASE_DIR, "VijayaBharathiERP.apk"),
+    ]
+    for apk_path in candidate_paths:
+        if os.path.exists(apk_path):
+            return send_file(apk_path, as_attachment=True, download_name="VijayaBharathiERP.apk")
     return jsonify({"error": "APK file not found"}), 404
 
 

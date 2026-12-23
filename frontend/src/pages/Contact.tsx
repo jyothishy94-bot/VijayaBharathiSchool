@@ -1,11 +1,12 @@
 import React, { useState } from "react";
 import { motion } from "framer-motion";
-import { MapPin, Phone, Mail, Send, Loader2 } from "lucide-react";
+import { MapPin, Phone, Mail, Send, Loader2, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { submitContactMessage } from "@/lib/firebase";
+import { CAMPUS_LOCATION } from "@/lib/campusLocation";
 
 export default function Contact() {
   const { toast } = useToast();
@@ -128,18 +129,32 @@ export default function Contact() {
               </div>
 
               {/* Google Maps Embed */}
-              <div className="rounded-2xl overflow-hidden border border-gray-200 shadow-sm">
+              <div className="rounded-2xl overflow-hidden border border-gray-200 shadow-sm bg-white">
                 <iframe
-                  src="https://www.google.com/maps/embed?pb=!1m18!1m12!1m3!1d3876.518882006399!2d78.49080537482813!3d13.655845099307767!2m3!1f0!2f0!3f0!3m2!1i1024!2i768!4f13.1!3m3!1m2!1s0x3bb2b453e9a59573%3A0x5e5a6f2b4898634!2sVijaya%20Bharathi%20School!5e0!3m2!1sen!2sin!4v1716262446755!5m2!1sen!2sin"
+                  src={CAMPUS_LOCATION.embedUrl}
                   width="100%"
                   height="450"
                   style={{ border: 0 }}
                   allowFullScreen
                   loading="lazy"
                   referrerPolicy="no-referrer-when-downgrade"
-                  title="Vijaya Bharathi School Location"
+                  title={`${CAMPUS_LOCATION.name} Location`}
                   data-testid="map-embed"
                 />
+                <div className="px-4 py-3 border-t border-gray-100 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-mono text-gray-600">
+                    {CAMPUS_LOCATION.decimalCoords}
+                  </span>
+                  <a
+                    href={CAMPUS_LOCATION.directionsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 font-semibold text-primary hover:underline"
+                  >
+                    <span>Get Directions</span>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
               </div>
             </motion.div>
 

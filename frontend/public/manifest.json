@@ -1,7 +1,7 @@
 {
-  "name": "Vijaya Bharathi School",
-  "short_name": "VBHS",
-  "description": "Vijaya Bharathi School, Madanapalle - Quality Education, Discipline, and Excellence.",
+  "name": "Vijaya Bharathi ERP",
+  "short_name": "VBERP",
+  "description": "Vijaya Bharathi ERP - School Management, Admissions, and Administration Portal.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#1e3a8a",
