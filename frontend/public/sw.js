@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vberp-cache-v1';
+const CACHE_NAME = 'vb-erp-next-cache-v1';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',

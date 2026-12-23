@@ -215,7 +215,7 @@ const triggerStorageUpdate = (key: string) => {
 
 // --- API Helper Implementations ---
 
-const DEFAULT_CAPACITOR_ANDROID_API_BASE_URL = "https://vijayabharathierp.vercel.app";
+const DEFAULT_CAPACITOR_ANDROID_API_BASE_URL = "https://vijayabharathischool-rkyr.vercel.app";
 
 /**
  * Utility to resolve backend URL dynamically based on whether running in browser or native Capacitor APK

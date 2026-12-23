@@ -34,7 +34,7 @@ jobs:
       - name: Install frontend dependencies and build web bundle
         working-directory: frontend
         env:
-          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://vijayabharathierp.vercel.app' }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL || 'https://vijayabharathischool-rkyr.vercel.app' }}
         run: |
           npm ci
           npm run build
@@ -58,21 +58,21 @@ jobs:
       - name: Copy and commit APK to repository
         run: |
           mkdir -p apk
-          cp mobile_app/app/build/outputs/apk/debug/app-debug.apk apk/VijayaBharathiERP.apk
+          cp mobile_app/app/build/outputs/apk/debug/app-debug.apk apk/VijayaBharathiSchool.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add apk/VijayaBharathiERP.apk
+          git add apk/VijayaBharathiSchool.apk
           if ! git diff --staged --quiet; then
             git commit -m "chore: update compiled APK [skip ci]"
             git pull --rebase --autostash origin main
             git push origin HEAD:main
           else
-            echo "No changes to apk/VijayaBharathiERP.apk"
+            echo "No changes to apk/VijayaBharathiSchool.apk"
           fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VijayaBharathiERP.apk
-          path: apk/VijayaBharathiERP.apk
+          name: VijayaBharathiSchool.apk
+          path: apk/VijayaBharathiSchool.apk
           if-no-files-found: error

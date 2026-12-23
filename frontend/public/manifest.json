@@ -1,7 +1,8 @@
 {
-  "name": "Vijaya Bharathi ERP",
-  "short_name": "VBERP",
-  "description": "Vijaya Bharathi ERP - School Management, Admissions, and Administration Portal.",
+  "id": "/vb-erp-next",
+  "name": "VB ERP Next",
+  "short_name": "VB ERP Next",
+  "description": "VB ERP Next - Vijaya Bharathi School Management, Admissions, and Administration Portal.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#1e3a8a",

@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">Vijaya Bharathi ERP</string>
-    <string name="title_activity_main">Vijaya Bharathi ERP</string>
-    <string name="package_name">com.vijayabharathi.erp</string>
-    <string name="custom_url_scheme">com.vijayabharathi.erp</string>
+    <string name="app_name">VB ERP Next</string>
+    <string name="title_activity_main">VB ERP Next</string>
+    <string name="package_name">com.vijayabharathi.admin</string>
+    <string name="custom_url_scheme">com.vijayabharathi.admin</string>
 </resources>

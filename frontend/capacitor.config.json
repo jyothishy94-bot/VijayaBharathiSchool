@@ -1,6 +1,6 @@
 {
-  "appId": "com.vijayabharathi.erp",
-  "appName": "Vijaya Bharathi ERP",
+  "appId": "com.vijayabharathi.admin",
+  "appName": "VB ERP Next",
   "webDir": "dist",
   "android": {
     "path": "../mobile_app"

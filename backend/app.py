@@ -44,7 +44,7 @@ app = Flask(__name__)
 
 # Configure CORS for live Vercel deployment, custom CORS_ORIGINS, and Capacitor Android WebView origins
 ALLOWED_CORS_ORIGINS = [
-    "https://vijayabharathierp.vercel.app",
+    "https://vijayabharathischool-rkyr.vercel.app",
     "https://localhost",
     "http://localhost",
     "capacitor://localhost",
@@ -1083,15 +1083,15 @@ def _append_audit_log_to_github(date_str, json_line):
     if not token:
         return
     repo = (
-        os.environ.get("GITHUB_REPO", "jyothishy94-bot/VijayaBharathiERP").strip()
-        or "jyothishy94-bot/VijayaBharathiERP"
+        os.environ.get("GITHUB_REPO", "jyothishy94-bot/VijayaBharathiSchool").strip()
+        or "jyothishy94-bot/VijayaBharathiSchool"
     )
     branch = os.environ.get("GITHUB_BRANCH", "main").strip() or "main"
     api_url = f"https://api.github.com/repos/{repo}/contents/audit_logs/{date_str}.jsonl"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": "VijayaBharathiERP-AuditLogger/1.0",
+        "User-Agent": "VijayaBharathiSchool-AuditLogger/1.0",
         "Content-Type": "application/json",
     }
 
@@ -6119,12 +6119,12 @@ def erp_exams_progress_route(admission_no):
 @app.route("/api/download-apk", methods=["GET"])
 def download_apk():
     candidate_paths = [
-        os.path.join(os.path.dirname(BASE_DIR), "apk", "VijayaBharathiERP.apk"),
-        os.path.join(BASE_DIR, "VijayaBharathiERP.apk"),
+        os.path.join(os.path.dirname(BASE_DIR), "apk", "VijayaBharathiSchool.apk"),
+        os.path.join(BASE_DIR, "VijayaBharathiSchool.apk"),
     ]
     for apk_path in candidate_paths:
         if os.path.exists(apk_path):
-            return send_file(apk_path, as_attachment=True, download_name="VijayaBharathiERP.apk")
+            return send_file(apk_path, as_attachment=True, download_name="VijayaBharathiSchool.apk")
     return jsonify({"error": "APK file not found"}), 404
 
 
