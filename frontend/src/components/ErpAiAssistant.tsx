@@ -194,6 +194,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
       .map((m) => ({
         role: m.role,
         text: m.text,
+        ...(m.clarify?.options?.length ? { options: m.clarify.options } : {}),
       }));
   };
 

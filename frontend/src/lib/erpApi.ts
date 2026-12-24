@@ -1237,6 +1237,7 @@ export const ERP_DATA_UPDATED_EVENT = "erp-data-updated";
 export interface ErpAiHistoryItem {
   role: "user" | "assistant";
   text: string;
+  options?: string[];
 }
 
 export interface ErpAiHighlight {

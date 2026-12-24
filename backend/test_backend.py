@@ -1376,6 +1376,138 @@ class TestBackend(unittest.TestCase):
                 200,
             )
 
+            # 9. Cross-section Indian-name & typo-tolerant student search + duplicate disambiguation + multi-section attendance
+            for extra_stu in (
+                {"admissionNo": "VBHS-10A-01", "rollNo": "08", "studentName": "P. Rakshitha", "grade": "Class 10", "section": "A", "birthDate": "2011-03-10", "phone": "9000010001"},
+                {"admissionNo": "VBHS-10C-01", "rollNo": "12", "studentName": "K. Babu Rao", "grade": "Class 10", "section": "C", "birthDate": "2011-04-12", "phone": "9000010002"},
+                {"admissionNo": "VBHS-10C-02", "rollNo": "14", "studentName": "G. Rakshitha", "grade": "Class 10", "section": "C", "birthDate": "2011-05-14", "phone": "9000010003"},
+                {"admissionNo": "VBHS-10D-01", "rollNo": "03", "studentName": "Deekshitha", "grade": "Class 10", "section": "D", "birthDate": "2011-06-03", "phone": "9000010004"},
+                {"admissionNo": "VBHS-10D-02", "rollNo": "05", "studentName": "Pravasti", "grade": "Class 10", "section": "D", "birthDate": "2011-07-05", "phone": "9000010005"},
+            ):
+                self.app.post(
+                    "/api/erp/students",
+                    data=json.dumps(extra_stu),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                )
+
+            # Spacing, transposition, phonetic, compact initial matching across all sections (not stuck in Section A)
+            for q_name, exp_adm in (
+                ("Mark K.Babu Rao absent", "VBHS-10C-01"),
+                ("Mark K. Babu Roa absent", "VBHS-10C-01"),
+                ("Mark Dheekshitha absent", "VBHS-10D-01"),
+                ("Mark gorakshitha absent", "VBHS-10C-02"),
+                ("Mark pravasthi absent", "VBHS-10D-02"),
+            ):
+                res_m = json.loads(
+                    self.app.post(
+                        "/api/erp/ai-assistant",
+                        data=json.dumps({"message": q_name}),
+                        headers={"X-ERP-Token": p_token},
+                        content_type="application/json",
+                    ).data
+                )
+                self.assertEqual(res_m["type"], "action_preview", f"Expected preview for {q_name}, got {res_m}")
+                self.assertEqual(res_m["payload"]["records"].get(exp_adm), "Absent")
+
+            # Duplicate name across Class 10 A & C -> clarify with Full Name, Roll No, Class-Section chips + Mark ALL of them
+            dup_res = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Mark Rakshitha absent"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(dup_res["type"], "clarify")
+            self.assertGreaterEqual(len(dup_res["rows"]), 2)
+            self.assertTrue(any("Roll 14, Class 10 C" in opt for opt in dup_res["options"]))
+            self.assertTrue(any("Mark ALL of them absent" in opt for opt in dup_res["options"]))
+
+            # Clicking a specific disambiguation chip resolves directly to that single student
+            chip_pick = next(opt for opt in dup_res["options"] if "Roll 14, Class 10 C" in opt)
+            picked_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": chip_pick}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(picked_prev["type"], "action_preview")
+            self.assertEqual(picked_prev["payload"]["grade"], "Class 10")
+            self.assertEqual(picked_prev["payload"]["section"], "C")
+            self.assertEqual(picked_prev["payload"]["records"].get("VBHS-10C-02"), "Absent")
+
+            # Clicking "Mark ALL of them absent today" resolves across both 10-A and 10-C in one multi-section preview
+            all_chip = next(opt for opt in dup_res["options"] if "Mark ALL of them" in opt)
+            all_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({
+                        "message": all_chip,
+                        "history": [
+                            {"role": "user", "text": "Mark Rakshitha absent"},
+                            {"role": "assistant", "text": dup_res["reply"], "options": dup_res["options"]},
+                        ],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(all_prev["type"], "action_preview")
+            self.assertEqual(len(all_prev["payload"]["section_updates"]), 2)
+
+            # Multi-section "Mark Class 10 present today except K. Babu Rao, G. Rakshitha (Roll 14, Class 10 C), Pravasti"
+            multi_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({
+                        "message": "Mark Class 10 present today except K. Babu Rao, G. Rakshitha (Roll 14, Class 10 C), Pravasti"
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(multi_prev["type"], "action_preview")
+            sec_updates = multi_prev["payload"]["section_updates"]
+            self.assertEqual({(u["grade"], u["section"]) for u in sec_updates}, {("Class 10", "A"), ("Class 10", "C"), ("Class 10", "D")})
+
+            multi_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": multi_prev["action_id"],
+                    "action_type": multi_prev["action_type"],
+                    "payload": multi_prev["payload"],
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(multi_conf.status_code, 200)
+            self.assertTrue(json.loads(multi_conf.data)["ok"])
+
+            # 0-match query states exact searched scope + closest suggestions
+            miss_res = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Mark Pravasthii absent in Class 10"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            # Pravasthii matches Pravasti cleanly via phonetic/fuzzy OR if unknown name, shows Class 10 (Sections A, C, D)
+            miss_none = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Find student Zzzqwertyy in Class 10"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(miss_none["type"], "clarify")
+            self.assertIn("Class 10", miss_none["reply"])
+            self.assertIn("Sections A, C, D", miss_none["reply"])
+
             audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
             self.assertTrue(os.path.exists(audit_path))
             with open(audit_path, "r", encoding="utf-8") as f:

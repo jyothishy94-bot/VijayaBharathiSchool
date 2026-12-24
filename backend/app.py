@@ -7,6 +7,7 @@ import json
 import uuid
 import time
 import base64
+import difflib
 import hashlib
 import zipfile
 import datetime
@@ -2333,6 +2334,18 @@ for _idx in range(1, 11):
     ERP_CLASS_ALIASES[f"grade {_idx}{_suffix}"] = f"Class {_idx}"
 
 
+_ROMAN_CLASS_MAP = {
+    "i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5,
+    "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10,
+}
+for _rom, _num in _ROMAN_CLASS_MAP.items():
+    ERP_CLASS_ALIASES[_rom] = f"Class {_num}"
+    ERP_CLASS_ALIASES[f"class {_rom}"] = f"Class {_num}"
+    ERP_CLASS_ALIASES[f"class{_rom}"] = f"Class {_num}"
+    ERP_CLASS_ALIASES[f"grade {_rom}"] = f"Class {_num}"
+    ERP_CLASS_ALIASES[f"grade{_rom}"] = f"Class {_num}"
+
+
 def _normalize_dob(dob_str):
     val = str(dob_str or "").strip()
     if not val:
@@ -4386,7 +4399,7 @@ def erp_attendance_route():
             return jsonify({"error": "Valid grade, section, and date (YYYY-MM-DD) are required."}), 400
 
         try:
-            all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+            all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
             all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
         except RuntimeError as e:
             return jsonify({"error": str(e)}), 500
@@ -4595,7 +4608,7 @@ def erp_attendance_summary_route():
             return jsonify({"error": "Invalid month format. Expected YYYY-MM or 'all'."}), 400
 
     try:
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
         all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
     except RuntimeError as e:
         return jsonify({"error": str(e)}), 500
@@ -5497,7 +5510,7 @@ def erp_exams_marks_route():
         subject = scheme["subject"]
 
         try:
-            all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+            all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
             all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
         except RuntimeError as e:
             return jsonify({"error": str(e)}), 500
@@ -6197,17 +6210,31 @@ def _ai_extract_grade_section_from_text(text):
     else:
         m = re.search(r"\b(?:class|grade|std)\.?\s*(10|[1-9])(?:st|nd|rd|th)?\b", raw, re.IGNORECASE)
         if not m:
-            m = re.search(r"\b(10|[1-9])(?:st|nd|rd|th)\s*(?:class|grade|std)?\b", raw, re.IGNORECASE)
+            m = re.search(r"\b(10|[1-9])(?:st|nd|rd|th)(?:\s*(?:class|grade|std))?\b", raw, re.IGNORECASE)
         if not m:
-            m = re.search(r"\b(10|[1-9])\s*[- ]*\s*([A-D])\b", raw, re.IGNORECASE)
+            m = re.search(r"\b(10|[1-9])\s*[- ]+\s*([A-D])\b", raw, re.IGNORECASE)
+        if not m:
+            m = re.search(r"\b(10|[1-9])([A-D])\b", raw, re.IGNORECASE)
         if m:
             grade = f"Class {m.group(1)}"
+        else:
+            rom_m = re.search(r"\b(?:class|grade|std)\.?\s*(x|ix|viii|vii|vi|iv|v|iii|ii|i)\b", raw, re.IGNORECASE)
+            if not rom_m:
+                rom_m = re.search(r"\b(IX|X)(?:\s*[- ]+\s*[A-D]\b|\s+(?:section|sec)\b)", raw)
+            if rom_m:
+                num_val = _ROMAN_CLASS_MAP.get(rom_m.group(1).lower())
+                if num_val:
+                    grade = f"Class {num_val}"
 
     sec_m = re.search(r"\b(?:section|sec)\.?\s*([A-D])\b", raw, re.IGNORECASE)
     if not sec_m:
-        sec_m = re.search(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|LKG|UKG)(?:st|nd|rd|th)?\s*[- ]+\s*([A-D])\b", raw, re.IGNORECASE)
+        sec_m = re.search(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|LKG|UKG|IX|X)(?:st|nd|rd|th)?\s*[- ]+\s*([A-D])\b", raw, re.IGNORECASE)
     if not sec_m:
-        sec_m = re.search(r"\b(?:10|[1-9])(?:st|nd|rd|th)?\s*[- ]*([A-D])\b", raw, re.IGNORECASE)
+        sec_m = re.search(r"\b(?:10|[1-9])(?:st|nd|rd|th)?\s*[- ]+\s*([A-D])\b", raw, re.IGNORECASE)
+    if not sec_m:
+        sec_m = re.search(r"\b(?:10|[1-9])([A-D])\b", raw, re.IGNORECASE)
+    if not sec_m:
+        sec_m = re.search(r"\b(?:IX|X)\s*[- ]+\s*([A-D])\b", raw)
     if sec_m:
         section = sec_m.group(1).upper()
 
@@ -6412,19 +6439,21 @@ def _ai_build_system_instruction(user, today_ist):
         "CRITICAL RULES:\n"
         "1. Output ONLY a single valid JSON object. No markdown fences, no commentary outside JSON.\n"
         "2. NEVER invent numbers, student names, marks, or fee balances—only classify the intent and extract structured parameters.\n"
-        "3. If user is 'teacher' and asks to modify fees, notices, student accounts/profiles, seats/vacancies, admissions toggle, teacher accounts/passwords, or read/write ANY class/section outside their assigned scope, set intent='forbidden' with a clear explanation in 'reply'.\n"
-        "4. If user is greeting or asking what you can do, set intent='chat' with a warm reply matching their language (English/Telugu/Tenglish).\n"
-        "5. If user asks to edit/delete/update something or look up a student, and a required detail is missing (e.g., 'edit Ravi's phone number' without the new number), set intent='clarify' and ask a direct follow-up question in 'reply'.\n"
-        "6. Classify specific data questions as intent='read' with query_type in:\n"
+        "3. NEVER guess or default 'section' to 'A' or 'grade' to any class if the user did not mention it! Leave 'grade' and 'section' as empty strings \"\" whenever omitted so the backend searches ALL permitted classes and sections.\n"
+        "4. Default 'date' to Today (IST) whenever the user does not specify a date. NEVER ask the user for class/section/date before searching.\n"
+        "5. If user is 'teacher' and asks to modify fees, notices, student accounts/profiles, seats/vacancies, admissions toggle, teacher accounts/passwords, or read/write ANY class/section outside their assigned scope, set intent='forbidden' with a clear explanation in 'reply'.\n"
+        "6. If user is greeting or asking what you can do, set intent='chat' with a warm reply matching their language (English/Telugu/Tenglish).\n"
+        "7. If user asks to edit/delete/update something (other than locating a student by name) and a required new value is missing (e.g., 'edit Ravi's phone number' without the new number), set intent='clarify' and ask a direct follow-up question in 'reply'.\n"
+        "8. Classify specific data questions as intent='read' with query_type in:\n"
         "   attendance_today, attendance_summary, attendance_below_threshold, attendance_student,\n"
         "   marks_summary, marks_student, fees_summary, fees_pending, fees_student,\n"
         "   student_lookup, student_filter, list_notices, seats_status, admissions_status, school_overview.\n"
         "   IMPORTANT: ONLY use 'school_overview' when the user explicitly asks for an overall school/class overview or summary!\n"
-        "7. Classify state-changing commands as intent='write' with action_type in:\n"
+        "9. Classify state-changing commands as intent='write' with action_type in:\n"
         "   mark_attendance, update_marks, post_notice, edit_notice, delete_notice, delete_all_notices,\n"
         "   add_student, update_student, delete_student, update_vacancies, toggle_admissions,\n"
         "   record_fee_payment, update_fee.\n"
-        "8. Always normalize dates to YYYY-MM-DD, month to YYYY-MM, class to 'Class 1'..'Class 10'/'LKG'/'UKG', section to A/B/C/D.\n\n"
+        "10. Always normalize dates to YYYY-MM-DD, month to YYYY-MM, class to 'Class 1'..'Class 10'/'LKG'/'UKG', section to A/B/C/D (or \"\" if omitted).\n\n"
         "JSON Schema:\n"
         "{\n"
         '  "intent": "read" | "write" | "clarify" | "chat" | "forbidden",\n'
@@ -6772,26 +6801,56 @@ def _ai_fallback_plan(message, user, today_ist):
                 }]
             return {"intent": "write", "query_type": "", "action_type": "update_marks", "params": params, "reply": "", "suggested_followups": []}
 
-    # Mark attendance
+    # Mark attendance (supports multi-student except lists, single/multi absent/present, chips, Tenglish, and holidays)
     if any(k in low for k in ("mark ", "pettu", "cheyyi", "chey", "declare")) and any(k in low for k in ("present", "absent", "attendance", "holiday", "selavu")):
+        def _split_stu_names(seg_text):
+            cleaned = re.sub(r"\b(?:today|yesterday|tomorrow|please)\b", " ", str(seg_text or ""), flags=re.IGNORECASE)
+            # Only strip standalone trailing "in Class 10 C" outside parentheses
+            if "(" not in cleaned:
+                cleaned = re.sub(r"\bin\s+(?:class|grade|std)\.?\s*(?:10|[1-9]|lkg|ukg)(?:\s*[- ]*\s*[a-d])?\b", " ", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|lkg|ukg)(?:\s*[- ]*\s*[a-d])?\b", " ", cleaned, flags=re.IGNORECASE)
+                cleaned = re.sub(r"\b(?:section|sec)\.?\s*[a-d]\b", " ", cleaned, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-")
+            if not cleaned:
+                return []
+            # Split by comma or 'and' outside parentheses
+            parts = [x.strip(" ,.-") for x in re.split(r",\s*|\s+and\s+", cleaned) if x.strip(" ,.-")]
+            return parts
+
         if "holiday" in low or "selavu" in low:
             params["day_type"] = "holiday"
             params["apply_all_classes"] = any(k in low for k in ("all class", "whole school", "entire school", "school holiday"))
             reason_m = re.search(r"(?:reason|for|due to)[:\s]+(.+)$", raw, re.IGNORECASE)
             params["holiday_reason"] = reason_m.group(1).strip() if reason_m else "School Holiday"
+        elif any(k in low for k in ("except", "other than", "leaving", "apart from")):
+            exc_m = re.search(r"\b(?:except|other than|leaving|apart from)\s+(.+)$", raw, re.IGNORECASE)
+            names = _split_stu_names(exc_m.group(1) if exc_m else "")
+            if "absent" in low and "present" not in low:
+                params["mark_all_status"] = "Absent"
+                params["present_students"] = names
+            else:
+                params["mark_all_status"] = "Present"
+                params["absent_students"] = names
         elif "absent" in low and not any(k in low for k in ("all absent", "section absent", "everyone absent")):
             m_abs = re.search(r"\b(?:mark|set)\s+(.+?)\s+absent\b", raw, re.IGNORECASE)
             if not m_abs:
                 m_abs = re.search(r"^(.+?)\s+absent\s+(?:pettu|cheyyi|chey|cheyandi|mark)\b", raw, re.IGNORECASE)
             if m_abs:
-                cand = m_abs.group(1)
-                cand = re.sub(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|lkg|ukg)(?:\s*[- ]*\s*[a-d])?\b", " ", cand, flags=re.IGNORECASE)
-                cand = re.sub(r"\b(?:section|sec)\.?\s*[a-d]\b", " ", cand, flags=re.IGNORECASE)
-                cand = re.sub(r"\b(?:10|[1-9])(?:st|nd|rd|th)?\s*[- ]*[a-d]\b", " ", cand, flags=re.IGNORECASE)
-                cand = re.sub(r"\b(?:today|yesterday|tomorrow|in|for|of|students?)\b", " ", cand, flags=re.IGNORECASE)
-                cand = re.sub(r"\s+", " ", cand).strip(" ,.-")
-                if cand:
-                    params["absent_students"] = [x.strip() for x in re.split(r"\s*(?:,|and)\s*", cand) if x.strip()]
+                cand_raw = m_abs.group(1).strip()
+                if re.fullmatch(r"(?:all\s+of\s+them|them\s+all)", cand_raw, re.IGNORECASE):
+                    params["absent_students"] = ["__ALL_FROM_HISTORY__"]
+                else:
+                    params["absent_students"] = _split_stu_names(cand_raw)
+        elif "present" in low and not any(k in low for k in ("everyone", "all present", "whole", "entire", "my section", "my class")) and not (
+            re.search(r"\b(?:mark|set)\s+(?:class|grade|std|lkg|ukg|10|[1-9]|sec|section)\b", low)
+        ):
+            m_pres = re.search(r"\b(?:mark|set)\s+(.+?)\s+present\b", raw, re.IGNORECASE)
+            if m_pres:
+                cand_raw = m_pres.group(1).strip()
+                if re.fullmatch(r"(?:all\s+of\s+them|them\s+all)", cand_raw, re.IGNORECASE):
+                    params["present_students"] = ["__ALL_FROM_HISTORY__"]
+                else:
+                    params["present_students"] = _split_stu_names(cand_raw)
         else:
             params["mark_all_status"] = "Absent" if "all absent" in low else "Present"
         return {"intent": "write", "query_type": "", "action_type": "mark_attendance", "params": params, "reply": "", "suggested_followups": []}
@@ -6884,21 +6943,33 @@ def _ai_fallback_plan(message, user, today_ist):
         return {"intent": "read", "query_type": "attendance_below_threshold", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     if any(k in low for k in ("attendance", "haajaru", "present", "absent")):
-        if adm_no:
+        if not adm_no:
+            stu_q_m = re.search(r"\battendance\s+(?:of|for)\s+(?!today|yesterday|this\s+month|class|grade)([A-Za-z0-9.\s()-]{2,45})$", raw, re.IGNORECASE)
+            if stu_q_m and not grade:
+                params["student_query"] = stu_q_m.group(1).strip(" ?.")
+        if adm_no or params["student_query"]:
             return {"intent": "read", "query_type": "attendance_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         if any(k in low for k in ("monthly", "summary", "report", "percentage", "%")):
             return {"intent": "read", "query_type": "attendance_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         return {"intent": "read", "query_type": "attendance_today", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     if any(k in low for k in ("fee", "fees", "pending", "balance", "due", "collection", "receipt")):
-        if adm_no:
+        if not adm_no:
+            stu_q_m = re.search(r"\b(?:fees?|balance|dues?)\s+(?:of|for)\s+(?!class|grade|all)([A-Za-z0-9.\s()-]{2,45})$", raw, re.IGNORECASE)
+            if stu_q_m and not grade:
+                params["student_query"] = stu_q_m.group(1).strip(" ?.")
+        if adm_no or params["student_query"]:
             return {"intent": "read", "query_type": "fees_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         if "pending" in low or "due" in low or "balance" in low:
             return {"intent": "read", "query_type": "fees_pending" if "student" in low or grade else "fees_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         return {"intent": "read", "query_type": "fees_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     if any(k in low for k in ("mark", "marks", "progress", "topper", "result", "exam", "fa-", "sa-", "fa1", "sa1")):
-        if adm_no:
+        if not adm_no:
+            stu_q_m = re.search(r"\b(?:marks?|progress|result)\s+(?:of|for)\s+(?!class|grade|fa|sa)([A-Za-z0-9.\s()-]{2,45})$", raw, re.IGNORECASE)
+            if stu_q_m and not grade:
+                params["student_query"] = stu_q_m.group(1).strip(" ?.")
+        if adm_no or params["student_query"]:
             return {"intent": "read", "query_type": "marks_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         return {"intent": "read", "query_type": "marks_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
@@ -6954,106 +7025,492 @@ def _ai_fallback_plan(message, user, today_ist):
     return {"intent": "unknown", "query_type": "", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
 
-def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="", section=""):
-    scoped = list(students)
-    if grade:
-        scoped = [s for s in scoped if s.get("grade") == grade]
-    if section:
-        scoped = [s for s in scoped if str(s.get("section") or "A").upper() == section.upper()]
+def _stu_name(s):
+    return str(s.get("studentName") or s.get("name") or s.get("student_name") or s.get("full_name") or "").strip()
 
-    if admission_no:
-        exact = _find_student_by_admission_no(scoped, admission_no)
+
+def _stu_roll(s):
+    return str(s.get("rollNo") or s.get("roll_no") or s.get("rollNumber") or "").strip()
+
+
+def _stu_adm(s):
+    return str(s.get("admissionNo") or s.get("admission_no") or "").strip().upper()
+
+
+def _stu_grade(s):
+    raw_g = str(s.get("grade") or s.get("class") or s.get("class_name") or "").strip()
+    return _normalize_erp_grade(raw_g) or raw_g
+
+
+def _stu_section(s):
+    return _normalize_erp_section(s.get("section") or "A")
+
+
+def _stu_phone(s):
+    return str(s.get("phone") or s.get("mobile") or s.get("contact") or "").strip()
+
+
+def _stu_guardian(s):
+    return str(s.get("guardianName") or s.get("guardian_name") or s.get("parentName") or "").strip()
+
+
+def _ai_normalize_student_dict(s):
+    if not isinstance(s, dict):
+        return s
+    out = dict(s)
+    out["studentName"] = _stu_name(s)
+    out["rollNo"] = _stu_roll(s)
+    out["admissionNo"] = _stu_adm(s)
+    out["grade"] = _stu_grade(s)
+    out["section"] = _stu_section(s)
+    out["phone"] = _stu_phone(s)
+    out["guardianName"] = _stu_guardian(s)
+    return out
+
+
+def _ai_phonetic_fold(text):
+    s = str(text or "").lower().strip()
+    if not s:
+        return ""
+    for src, dst in (
+        ("dh", "d"),
+        ("th", "t"),
+        ("bh", "b"),
+        ("kh", "k"),
+        ("gh", "g"),
+        ("ph", "f"),
+        ("sh", "s"),
+        ("ch", "c"),
+        ("ee", "i"),
+        ("oo", "u"),
+        ("aa", "a"),
+    ):
+        s = s.replace(src, dst)
+    s = s.replace("y", "i").replace("w", "v")
+    s = re.sub(r"([a-z0-9])\1+", r"\1", s)
+    return s
+
+
+def _ai_name_forms(raw_name):
+    clean = re.sub(r"[^a-z0-9\s]", " ", str(raw_name or "").lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    tokens = [t for t in clean.split(" ") if t]
+    compact = "".join(tokens)
+
+    no_init_tokens = [t for t in tokens if not (len(t) == 1 and t.isalpha())]
+    if not no_init_tokens:
+        no_init_tokens = list(tokens)
+    no_init = " ".join(no_init_tokens)
+    no_init_compact = "".join(no_init_tokens)
+
+    phon_tokens = [_ai_phonetic_fold(t) for t in tokens if _ai_phonetic_fold(t)]
+    phon_clean = " ".join(phon_tokens)
+    phon_compact = "".join(phon_tokens)
+
+    phon_noinit_tokens = [_ai_phonetic_fold(t) for t in no_init_tokens if _ai_phonetic_fold(t)]
+    phon_noinit = " ".join(phon_noinit_tokens)
+    phon_noinit_compact = "".join(phon_noinit_tokens)
+
+    return {
+        "clean": clean,
+        "tokens": tokens,
+        "compact": compact,
+        "no_init": no_init,
+        "no_init_tokens": no_init_tokens,
+        "no_init_compact": no_init_compact,
+        "phon_clean": phon_clean,
+        "phon_tokens": phon_tokens,
+        "phon_compact": phon_compact,
+        "phon_noinit": phon_noinit,
+        "phon_noinit_tokens": phon_noinit_tokens,
+        "phon_noinit_compact": phon_noinit_compact,
+    }
+
+
+def _ai_describe_search_scope(scoped_students, grade="", section=""):
+    by_grade = {}
+    for s in scoped_students:
+        g = _stu_grade(s)
+        sec = _stu_section(s)
+        if g:
+            by_grade.setdefault(g, set()).add(sec)
+
+    if not by_grade:
+        if grade and section:
+            return f"{grade} (Section {section}) — 0 students"
+        if grade:
+            return f"{grade} — 0 students"
+        return "0 students"
+
+    ordered_grades = sorted(by_grade.keys(), key=lambda g: ERP_GRADE_ORDER.get(g, 999))
+    if grade and len(ordered_grades) == 1:
+        secs = ", ".join(sorted(by_grade[ordered_grades[0]]))
+        return f"{ordered_grades[0]} (Sections {secs}) — {len(scoped_students)} students"
+
+    parts = [f"{g} ({', '.join(sorted(by_grade[g]))})" for g in ordered_grades[:6]]
+    if len(ordered_grades) > 6:
+        parts.append(f"+{len(ordered_grades) - 6} more classes")
+    return f"{'; '.join(parts)} — {len(scoped_students)} students"
+
+
+def find_matching_students(students, query="", admission_no="", roll_no="", grade="", section="", min_score=0.72):
+    """
+    Search permitted students across all matching classes/sections with defensive schema reading,
+    initial/spacing normalization, phonetic folding, and SequenceMatcher typo tolerance.
+    Returns dict: {"matches": [...], "suggestions": [...], "scope_label": "...", "searched_count": N, "top_score": float}
+    """
+    raw_q = str(query or "").strip()
+    inline_adm = str(admission_no or "").strip().upper()
+    inline_roll = str(roll_no or "").strip()
+    inline_grade = _normalize_erp_grade(grade) if grade else ""
+    inline_sec = _normalize_erp_section(section) if section else ""
+
+    # Parse inline disambiguation chips like "G. Rakshitha (Roll 14, Class 10 C)" or "VBHS-2601"
+    if raw_q:
+        adm_in_q = re.search(r"\b(VBHS[-_][A-Za-z0-9-]+|VBHS\d+[A-Za-z0-9-]*)\b", raw_q, re.IGNORECASE)
+        if adm_in_q and not inline_adm:
+            inline_adm = adm_in_q.group(1).upper()
+
+        paren_m = re.search(r"\(([^)]+)\)", raw_q)
+        if paren_m:
+            paren_txt = paren_m.group(1)
+            r_in_p = re.search(r"\broll\s*(?:no\.?)?\s*[:#]?\s*(\d{1,3})\b", paren_txt, re.IGNORECASE)
+            if r_in_p and not inline_roll:
+                inline_roll = r_in_p.group(1)
+            g_p, s_p = _ai_extract_grade_section_from_text(paren_txt)
+            if g_p and not inline_grade:
+                inline_grade = g_p
+            if s_p and not inline_sec:
+                inline_sec = s_p
+            raw_q = re.sub(r"\([^)]*\)", "", raw_q).strip(" ,.-")
+
+    norm_students = [_ai_normalize_student_dict(s) for s in students if isinstance(s, dict)]
+    scoped = list(norm_students)
+    if inline_grade:
+        scoped = [s for s in scoped if s.get("grade") == inline_grade]
+    if inline_sec:
+        scoped = [s for s in scoped if str(s.get("section") or "A").upper() == inline_sec.upper()]
+
+    scope_label = _ai_describe_search_scope(scoped, inline_grade, inline_sec)
+
+    # 1. Exact Admission No match
+    if inline_adm:
+        exact = _find_student_by_admission_no(scoped, inline_adm)
         if exact:
-            return exact, []
-        # Also check full list if grade/section filter caused miss (caller enforces scope)
-        exact_any = _find_student_by_admission_no(students, admission_no)
-        if exact_any:
-            return exact_any, []
+            return {"matches": [exact], "suggestions": [], "scope_label": scope_label, "searched_count": len(scoped), "top_score": 1.0}
+        exact_any = _find_student_by_admission_no(norm_students, inline_adm)
+        if exact_any and not inline_grade and not inline_sec:
+            return {"matches": [exact_any], "suggestions": [], "scope_label": scope_label, "searched_count": len(scoped), "top_score": 1.0}
 
-    if roll_no:
-        clean_roll = str(roll_no).strip().lstrip("0") or "0"
+    # 2. Roll No match (handles explicit roll_no OR "Roll 14" / "#14" / "14")
+    eff_roll = inline_roll
+    if not eff_roll and raw_q:
+        rm = re.match(r"^(?:roll\s*(?:no\.?|number)?\s*)?#?(\d{1,3})$", raw_q, re.IGNORECASE)
+        if rm:
+            eff_roll = rm.group(1)
+
+    if eff_roll and not raw_q or (eff_roll and re.match(r"^(?:roll\s*(?:no\.?|number)?\s*)?#?\d{1,3}$", raw_q, re.IGNORECASE)):
+        clean_roll = str(eff_roll).strip().lstrip("0") or "0"
         roll_matches = [
             s for s in scoped
-            if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
-            and str(s.get("rollNo") or "").strip() != ""
+            if str(s.get("rollNo") or "").strip() != ""
+            and (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
         ]
-        if len(roll_matches) == 1:
-            return roll_matches[0], []
-        if len(roll_matches) > 1:
-            return None, roll_matches
+        return {
+            "matches": roll_matches,
+            "suggestions": [],
+            "scope_label": scope_label,
+            "searched_count": len(scoped),
+            "top_score": 1.0 if roll_matches else 0.0,
+        }
 
-    q = str(query or "").strip()
-    if q:
-        # Check if q is actually an admission number or roll number
-        adm_match = _find_student_by_admission_no(scoped, q)
-        if adm_match:
-            return adm_match, []
-        roll_m = re.match(r"^(?:roll\s*(?:no\.?)?\s*)?#?(\d{1,3})$", q, re.IGNORECASE)
-        if roll_m:
-            clean_roll = roll_m.group(1).lstrip("0") or "0"
-            r_matches = [
-                s for s in scoped
-                if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
-                and str(s.get("rollNo") or "").strip() != ""
-            ]
-            if len(r_matches) == 1:
-                return r_matches[0], []
-            if len(r_matches) > 1:
-                return None, r_matches
+    # If both a name AND roll_no came from a chip like "G. Rakshitha (Roll 14, Class 10 C)", narrow by roll if present
+    if eff_roll:
+        clean_roll = str(eff_roll).strip().lstrip("0") or "0"
+        roll_narrowed = [
+            s for s in scoped
+            if str(s.get("rollNo") or "").strip() != ""
+            and (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
+        ]
+        if roll_narrowed:
+            scoped = roll_narrowed
 
-        q_digits = re.sub(r"\D", "", q)
+    if not raw_q:
+        return {"matches": [], "suggestions": [], "scope_label": scope_label, "searched_count": len(scoped), "top_score": 0.0}
+
+    # Check if raw_q is an admission number
+    adm_direct = _find_student_by_admission_no(scoped, raw_q)
+    if adm_direct:
+        return {"matches": [adm_direct], "suggestions": [], "scope_label": scope_label, "searched_count": len(scoped), "top_score": 1.0}
+
+    q_digits = re.sub(r"\D", "", raw_q)
+    qf = _ai_name_forms(raw_q)
+    scored = []
+
+    for stu in scoped:
+        best = 0.0
         if len(q_digits) >= 5:
-            phone_matches = [
-                s for s in scoped
-                if q_digits in re.sub(r"\D", "", str(s.get("phone") or ""))
+            p_digits = re.sub(r"\D", "", str(stu.get("phone") or ""))
+            if p_digits and q_digits in p_digits:
+                best = 1.0
+
+        sf = _ai_name_forms(stu.get("studentName") or "")
+        if sf["clean"] and qf["clean"]:
+            # Exact forms (1.0)
+            if (
+                qf["clean"] == sf["clean"]
+                or (qf["compact"] and qf["compact"] == sf["compact"])
+                or (len(qf["no_init"]) >= 3 and qf["no_init"] == sf["no_init"])
+            ):
+                best = max(best, 1.0)
+
+            # Phonetic exact match (0.97)
+            if (
+                (len(qf["phon_compact"]) >= 3 and qf["phon_compact"] == sf["phon_compact"])
+                or (len(qf["phon_noinit"]) >= 3 and qf["phon_noinit"] == sf["phon_noinit"])
+                or (len(qf["phon_noinit_compact"]) >= 3 and qf["phon_noinit_compact"] == sf["phon_noinit_compact"])
+            ):
+                best = max(best, 0.97)
+
+            # Exact token match (0.95)
+            if (
+                (len(qf["no_init"]) >= 3 and qf["no_init"] in sf["tokens"])
+                or (len(qf["phon_noinit"]) >= 3 and qf["phon_noinit"] in sf["phon_tokens"])
+            ):
+                best = max(best, 0.95)
+
+            # Substring match (0.92)
+            if (
+                (len(qf["no_init"]) >= 4 and (qf["no_init"] in sf["no_init"] or qf["no_init"] in sf["clean"]))
+                or (len(qf["compact"]) >= 4 and qf["compact"] in sf["compact"])
+                or (len(qf["phon_noinit_compact"]) >= 4 and qf["phon_noinit_compact"] in sf["phon_compact"])
+            ):
+                best = max(best, 0.92)
+
+            # Fuzzy / transposition SequenceMatcher across normalized forms
+            pairs = [
+                (qf["clean"], sf["clean"]),
+                (qf["compact"], sf["compact"]),
+                (qf["no_init"], sf["no_init"]),
+                (qf["no_init_compact"], sf["no_init_compact"]),
+                (qf["phon_clean"], sf["phon_clean"]),
+                (qf["phon_compact"], sf["phon_compact"]),
+                (qf["phon_noinit"], sf["phon_noinit"]),
+                (qf["phon_noinit_compact"], sf["phon_noinit_compact"]),
             ]
-            if len(phone_matches) == 1:
-                return phone_matches[0], []
-            if len(phone_matches) > 1:
-                return None, phone_matches
+            for a, b in pairs:
+                if a and b:
+                    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+                    if ratio > best:
+                        best = ratio
 
-        q_low = q.lower()
-        exact_names = [s for s in scoped if str(s.get("studentName") or "").strip().lower() == q_low]
-        if len(exact_names) == 1:
-            return exact_names[0], []
-        if len(exact_names) > 1:
-            return None, exact_names
+            # Token-by-token best match (handles initials omitted, reordered/misspelled parts)
+            q_tok_list = qf["no_init_tokens"] if len(qf["no_init_tokens"]) >= 2 else (qf["tokens"] if len(qf["tokens"]) >= 2 else [])
+            if q_tok_list and sf["tokens"]:
+                tok_scores = []
+                for qt in q_tok_list:
+                    qp = _ai_phonetic_fold(qt)
+                    t_best = 0.0
+                    for st, sp in zip(sf["tokens"], sf["phon_tokens"]):
+                        r1 = difflib.SequenceMatcher(None, qt, st).ratio()
+                        r2 = difflib.SequenceMatcher(None, qp, sp).ratio() if (qp and sp) else 0.0
+                        t_best = max(t_best, r1, r2)
+                    tok_scores.append(t_best)
+                avg_tok = sum(tok_scores) / len(tok_scores)
+                # Slightly temper pure token average when single short token wouldn't reach here
+                if avg_tok > best:
+                    best = avg_tok
 
-        partial_names = [s for s in scoped if q_low in str(s.get("studentName") or "").strip().lower()]
-        if len(partial_names) == 1:
-            return partial_names[0], []
-        if len(partial_names) > 1:
-            return None, partial_names
+        if best > 0:
+            scored.append({"student": stu, "score": round(best, 4)})
 
+    scored.sort(
+        key=lambda item: (
+            -item["score"],
+            ERP_GRADE_ORDER.get(item["student"].get("grade"), 999),
+            str(item["student"].get("section") or "A"),
+            str(item["student"].get("rollNo") or ""),
+            str(item["student"].get("studentName") or ""),
+        )
+    )
+
+    if not scored:
+        return {"matches": [], "suggestions": [], "scope_label": scope_label, "searched_count": len(scoped), "top_score": 0.0}
+
+    top_score = scored[0]["score"]
+    exact_hits = [r for r in scored if r["score"] >= 0.99]
+    if exact_hits:
+        return {
+            "matches": [r["student"] for r in exact_hits],
+            "suggestions": [],
+            "scope_label": scope_label,
+            "searched_count": len(scoped),
+            "top_score": top_score,
+        }
+
+    strong_hits = [r for r in scored if r["score"] >= 0.90]
+    if strong_hits:
+        return {
+            "matches": [r["student"] for r in strong_hits],
+            "suggestions": [],
+            "scope_label": scope_label,
+            "searched_count": len(scoped),
+            "top_score": top_score,
+        }
+
+    fuzzy_hits = [r for r in scored if r["score"] >= min_score]
+    if fuzzy_hits:
+        # If one fuzzy candidate is clearly stronger than #2, select it directly
+        if len(fuzzy_hits) >= 2 and fuzzy_hits[0]["score"] >= 0.85 and (fuzzy_hits[0]["score"] - fuzzy_hits[1]["score"]) >= 0.10:
+            return {
+                "matches": [fuzzy_hits[0]["student"]],
+                "suggestions": [],
+                "scope_label": scope_label,
+                "searched_count": len(scoped),
+                "top_score": top_score,
+            }
+        return {
+            "matches": [r["student"] for r in fuzzy_hits],
+            "suggestions": [],
+            "scope_label": scope_label,
+            "searched_count": len(scoped),
+            "top_score": top_score,
+        }
+
+    suggestions = [r["student"] for r in scored if r["score"] >= 0.55][:3]
+    return {
+        "matches": [],
+        "suggestions": suggestions,
+        "scope_label": scope_label,
+        "searched_count": len(scoped),
+        "top_score": top_score,
+    }
+
+
+def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="", section=""):
+    res = find_matching_students(
+        students,
+        query=query,
+        admission_no=admission_no,
+        roll_no=roll_no,
+        grade=grade,
+        section=section,
+    )
+    matches = res["matches"]
+    if len(matches) == 1:
+        return matches[0], []
+    if len(matches) > 1:
+        return None, matches
     return None, []
 
 
-def _ai_format_student_disambiguation(matches, query_label, action_hint=""):
+def _ai_format_student_label(stu):
+    name = _stu_name(stu)
+    roll = _stu_roll(stu) or "—"
+    grade = _stu_grade(stu)
+    sec = _stu_section(stu)
+    return f"{name} (Roll {roll}, {grade} {sec})"
+
+
+def _ai_format_student_disambiguation(matches, query_label, action_hint="", attendance_status="", date_str=""):
     rows = [
         [
-            str(s.get("admissionNo") or ""),
-            str(s.get("rollNo") or "—"),
-            str(s.get("studentName") or ""),
-            str(s.get("grade") or ""),
-            str(s.get("section") or "A"),
-            str(s.get("phone") or "—"),
+            str(idx),
+            _stu_name(s),
+            _stu_roll(s) or "—",
+            f"{_stu_grade(s)} - Sec {_stu_section(s)}",
+            _stu_adm(s),
+            _stu_phone(s) or "—",
         ]
-        for s in matches[:15]
+        for idx, s in enumerate(matches[:15], start=1)
     ]
-    followups = [
-        f"{action_hint} {s.get('admissionNo')}".strip()
-        if action_hint
-        else f"Find student {s.get('admissionNo')}"
-        for s in matches[:4]
+
+    att_word = attendance_status.lower() if attendance_status in ("Present", "Absent") else ""
+    when_suffix = f" on {date_str}" if (date_str and date_str != _ist_today_str()) else " today"
+
+    if att_word:
+        followups = [
+            f"Mark {_ai_format_student_label(s)} {att_word}{when_suffix}"
+            for s in matches[:6]
+        ]
+        if len(matches) >= 2:
+            followups.append(f"Mark ALL of them {att_word}{when_suffix}")
+        question = f"Whom should I mark {att_word}?"
+    else:
+        followups = [
+            f"{action_hint} {_ai_format_student_label(s)}".strip()
+            if action_hint
+            else f"Find student {_ai_format_student_label(s)}"
+            for s in matches[:6]
+        ]
+        question = "Which student did you mean?"
+
+    lines = [
+        f"{idx}. {_stu_name(s)} — Roll {_stu_roll(s) or '—'} ({_stu_grade(s)} - Sec {_stu_section(s)})"
+        for idx, s in enumerate(matches[:8], start=1)
     ]
+    reply_text = f"Found {len(matches)} student(s) matching '{query_label}'. {question}\n" + "\n".join(lines)
+
     return {
         "type": "clarify",
-        "reply": f"Multiple students matched '{query_label}'. Which student did you mean?",
+        "reply": reply_text,
         "options": followups,
         "highlights": [{"label": "Matches Found", "value": str(len(matches))}],
-        "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Phone"],
+        "columns": ["#", "Full Name", "Roll No.", "Class - Section", "Admission No", "Phone"],
         "rows": rows,
         "suggested_followups": followups,
+    }
+
+
+def _ai_format_no_student_match(query_label, search_res, action_hint="", attendance_status="", date_str=""):
+    scope_label = search_res.get("scope_label") or "accessible students"
+    suggestions = search_res.get("suggestions") or []
+    att_word = attendance_status.lower() if attendance_status in ("Present", "Absent") else ""
+    when_suffix = f" on {date_str}" if (date_str and date_str != _ist_today_str()) else " today"
+
+    if suggestions:
+        sugg_lines = [
+            f"{idx}. {_stu_name(s)} — Roll {_stu_roll(s) or '—'} ({_stu_grade(s)} - Sec {_stu_section(s)})"
+            for idx, s in enumerate(suggestions, start=1)
+        ]
+        if att_word:
+            followups = [
+                f"Mark {_ai_format_student_label(s)} {att_word}{when_suffix}"
+                for s in suggestions
+            ]
+        else:
+            followups = [
+                f"{action_hint} {_ai_format_student_label(s)}".strip()
+                if action_hint
+                else f"Find student {_ai_format_student_label(s)}"
+                for s in suggestions
+            ]
+        reply = (
+            f"No exact match found for '{query_label}' (Searched {scope_label}). "
+            f"Did you mean one of these closest matches?\n" + "\n".join(sugg_lines)
+        )
+        rows = [
+            [str(idx), _stu_name(s), _stu_roll(s) or "—", f"{_stu_grade(s)} - Sec {_stu_section(s)}", _stu_adm(s)]
+            for idx, s in enumerate(suggestions, start=1)
+        ]
+        return {
+            "type": "clarify",
+            "reply": reply,
+            "options": followups,
+            "highlights": [{"label": "Search Scope", "value": scope_label}],
+            "columns": ["#", "Full Name", "Roll No.", "Class - Section", "Admission No"],
+            "rows": rows,
+            "suggested_followups": followups,
+        }
+
+    return {
+        "type": "clarify",
+        "reply": f"Could not find any student matching '{query_label}' (Searched {scope_label}). Please check the spelling, Roll No., or Admission No.",
+        "options": [],
+        "highlights": [{"label": "Search Scope", "value": scope_label}],
+        "columns": [],
+        "rows": [],
+        "suggested_followups": ["List all students"],
     }
 
 
@@ -7237,7 +7694,7 @@ def _ai_handle_read_query(user, plan, raw_message):
     today_ist = _ist_today_str()
     grade_filter, section_filter = _ai_resolve_scope_filters(user, params)
 
-    all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+    all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
     active_students = [
         s for s in all_students
         if s.get("status", "Active") == "Active"
@@ -7472,25 +7929,20 @@ def _ai_handle_read_query(user, plan, raw_message):
 
     # 3. Single Student Attendance
     if query_type == "attendance_student":
-        stu, matches = _ai_resolve_student(
-            scoped_students,
+        search_res = find_matching_students(
+            active_students,
             query=params.get("student_query"),
             admission_no=params.get("admission_no"),
             roll_no=params.get("roll_no"),
             grade=grade_filter,
             section=section_filter,
         )
-        if matches:
-            return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
-        if not stu:
-            return {
-                "type": "answer",
-                "reply": "I could not find a matching student in your accessible roster. Please provide the student's Admission No. or full name.",
-                "highlights": [],
-                "columns": [],
-                "rows": [],
-                "suggested_followups": ["Today's attendance", "List students"],
-            }
+        matches = search_res["matches"]
+        if len(matches) > 1:
+            return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"), action_hint="Attendance of")
+        if not matches:
+            return _ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Attendance of")
+        stu = matches[0]
 
         adm = str(stu.get("admissionNo") or "").strip().upper()
         stu_g = str(stu.get("grade") or "")
@@ -7544,16 +7996,20 @@ def _ai_handle_read_query(user, plan, raw_message):
         req_subject = _canonical_subject_name(params.get("subject")) if params.get("subject") else ""
 
         if query_type == "marks_student" or params.get("admission_no") or params.get("student_query"):
-            stu, matches = _ai_resolve_student(
-                scoped_students,
+            search_res = find_matching_students(
+                active_students,
                 query=params.get("student_query"),
                 admission_no=params.get("admission_no"),
                 roll_no=params.get("roll_no"),
                 grade=grade_filter,
                 section=section_filter,
             )
-            if matches:
-                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
+            matches = search_res["matches"]
+            if len(matches) > 1:
+                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"), action_hint="Marks of")
+            if not matches and query_type == "marks_student":
+                return _ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Marks of")
+            stu = matches[0] if matches else None
             if stu:
                 adm = str(stu.get("admissionNo") or "").strip().upper()
                 adm_tok = _normalize_admission_no_token(adm)
@@ -7686,16 +8142,20 @@ def _ai_handle_read_query(user, plan, raw_message):
         fee_by_adm = {_normalize_admission_no_token(d.get("admissionNo") or d.get("id")): d for d in fee_docs}
 
         if query_type == "fees_student" or params.get("admission_no") or params.get("student_query"):
-            stu, matches = _ai_resolve_student(
-                scoped_students,
+            search_res = find_matching_students(
+                active_students,
                 query=params.get("student_query"),
                 admission_no=params.get("admission_no"),
                 roll_no=params.get("roll_no"),
                 grade=grade_filter,
                 section=section_filter,
             )
-            if matches:
-                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
+            matches = search_res["matches"]
+            if len(matches) > 1:
+                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"), action_hint="Fees of")
+            if not matches and query_type == "fees_student":
+                return _ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Fees of")
+            stu = matches[0] if matches else None
             if stu:
                 adm_tok = _normalize_admission_no_token(stu.get("admissionNo"))
                 view = _build_student_fee_view(stu, fee_by_adm.get(adm_tok))
@@ -7861,16 +8321,18 @@ def _ai_handle_read_query(user, plan, raw_message):
     if query_type in ("students_lookup", "student_lookup"):
         q_str = str(params.get("student_query") or params.get("admission_no") or params.get("roll_no") or "").strip()
         if q_str or params.get("roll_no") or params.get("admission_no"):
-            stu, multi_matches = _ai_resolve_student(
-                scoped_students,
+            search_res = find_matching_students(
+                active_students,
                 query=q_str,
                 admission_no=params.get("admission_no"),
                 roll_no=params.get("roll_no"),
                 grade=grade_filter,
                 section=section_filter,
             )
-            if multi_matches:
+            multi_matches = search_res["matches"]
+            if len(multi_matches) > 1:
                 return _ai_format_student_disambiguation(multi_matches, q_str or params.get("roll_no"))
+            stu = multi_matches[0] if len(multi_matches) == 1 else None
             if stu:
                 adm = str(stu.get("admissionNo") or "").strip().upper()
                 stu_g = str(stu.get("grade") or "")
@@ -7961,15 +8423,7 @@ def _ai_handle_read_query(user, plan, raw_message):
                     ),
                 }
 
-            return {
-                "type": "clarify",
-                "reply": f"No active student matched '{q_str}' in your accessible roster. Check the spelling or provide an Admission No. / Phone.",
-                "options": [],
-                "highlights": [],
-                "columns": [],
-                "rows": [],
-                "suggested_followups": ["List all students", "Students without phone numbers"],
-            }
+            return _ai_format_no_student_match(q_str or params.get("admission_no") or params.get("roll_no"), search_res)
 
         iit_cnt = sum(1 for s in scoped_students if is_iit_eligible(s.get("grade"), s.get("section")))
         rows = [
@@ -8102,7 +8556,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
     role = user.get("role")
     today_ist = _ist_today_str()
 
-    # 1. mark_attendance
+    # 1. mark_attendance (cross-section search FIRST, multi-section updates, preservation)
     if action_type == "mark_attendance":
         day_type = str(params.get("day_type") or "working").strip().lower()
         if day_type not in ("working", "holiday"):
@@ -8110,22 +8564,37 @@ def _ai_prepare_write_preview(user, plan, raw_message):
         date_str = _normalize_attendance_date(params.get("date")) or today_ist
         apply_all = bool(params.get("apply_all_classes")) and role == "principal"
 
-        grade, section, access_err = _resolve_grade_section_for_user(
-            user, params.get("grade"), params.get("section"), default_grade="", default_section=""
-        )
-        if access_err:
-            return jsonify({"error": access_err[0].get("error"), "reply": access_err[0].get("error")}), access_err[1]
+        # Resolve scope WITHOUT defaulting section to "A"
+        req_grade = _normalize_erp_grade(params.get("grade")) if params.get("grade") else ""
+        req_sec = _normalize_erp_section(params.get("section")) if params.get("section") else ""
 
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        if role == "teacher":
+            t_grade = str(user.get("assignedGrade") or "").strip()
+            t_section = str(user.get("assignedSection") or "").strip().upper()
+            if t_grade.upper() != "ALL":
+                req_grade = t_grade
+            if t_section != "ALL":
+                req_sec = t_section
+            if req_grade and req_sec:
+                access_err = _check_teacher_class_access(user, req_grade, req_sec)
+                if access_err:
+                    return _no_store_json({"error": access_err[0].get("error"), "reply": access_err[0].get("error")}, access_err[1])
+
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
+        active_students = [
+            s for s in all_students
+            if s.get("status", "Active") == "Active"
+            and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
+        ]
         all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
 
         if day_type == "holiday":
             holiday_reason = str(params.get("holiday_reason") or "").strip() or "School Holiday"
             if apply_all:
                 pairs = {
-                    (_normalize_erp_grade(s.get("grade")), _normalize_erp_section(s.get("section")))
-                    for s in all_students
-                    if _normalize_erp_grade(s.get("grade")) and _normalize_erp_section(s.get("section"))
+                    (_stu_grade(s), _stu_section(s))
+                    for s in active_students
+                    if _stu_grade(s) and _stu_section(s)
                 }
                 if not pairs:
                     pairs = {("Class 9", "A")}
@@ -8145,22 +8614,23 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                         "date": date_str,
                         "holidayReason": holiday_reason,
                         "applyAllClasses": True,
-                        "grade": grade or "Class 9",
-                        "section": section or "A",
+                        "grade": req_grade or "Class 9",
+                        "section": req_sec or "A",
                     },
                 })
 
-            if not grade or not section:
+            if not req_grade or not req_sec:
                 return _no_store_json({
-                    "type": "answer",
+                    "type": "clarify",
                     "reply": "Please specify the Class and Section (or say 'all classes') to mark a holiday.",
+                    "options": [f"Mark {date_str} holiday for all classes: School Holiday"],
                     "highlights": [],
                     "columns": [],
                     "rows": [],
                     "suggested_followups": [f"Mark {date_str} holiday for all classes: School Holiday"],
                 })
 
-            day_info = _resolve_date_day_status(all_attendance, grade, section, date_str)
+            day_info = _resolve_date_day_status(all_attendance, req_grade, req_sec, date_str)
             if role == "teacher" and day_info["alreadyMarked"]:
                 err_txt = "Attendance for this date is already submitted and locked. Only the Principal can modify it."
                 return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
@@ -8168,166 +8638,231 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             before_state = f"Holiday ({day_info['holidayReason']})" if day_info["isHoliday"] else ("Marked Working Day" if day_info["alreadyMarked"] else "Not Marked")
             return _no_store_json({
                 "type": "action_preview",
-                "reply": f"Ready to mark {grade} - Section {section} on {date_str} as Holiday ({holiday_reason}).",
+                "reply": f"Ready to mark {req_grade} - Section {req_sec} on {date_str} as Holiday ({holiday_reason}).",
                 "action_id": f"act_{uuid.uuid4().hex[:10]}",
                 "action_type": "mark_attendance",
-                "summary": f"Mark {grade} - Section {section} on {date_str} as Holiday: {holiday_reason}",
+                "summary": f"Mark {req_grade} - Section {req_sec} on {date_str} as Holiday: {holiday_reason}",
                 "changes": [
-                    {"field": "Class & Section", "before": before_state, "after": f"{grade} - Section {section}"},
+                    {"field": "Class & Section", "before": before_state, "after": f"{req_grade} - Section {req_sec}"},
                     {"field": "Day Status", "before": before_state, "after": f"Holiday ({holiday_reason})"},
                 ],
                 "payload": {
                     "dayType": "holiday",
-                    "grade": grade,
-                    "section": section,
+                    "grade": req_grade,
+                    "section": req_sec,
                     "date": date_str,
                     "holidayReason": holiday_reason,
                     "applyAllClasses": False,
                 },
             })
 
-        # Working day roll call
-        if not grade or not section:
-            # Try resolving unique student across school if absent_students has 1 student
-            abs_list = params.get("absent_students") or []
-            if len(abs_list) == 1 and role == "principal":
-                stu, matches = _ai_resolve_student(
-                    [s for s in all_students if s.get("status", "Active") == "Active"],
-                    query=abs_list[0],
-                )
-                if matches:
-                    return _no_store_json(_ai_format_student_disambiguation(matches, abs_list[0]))
-                if stu:
-                    grade = str(stu.get("grade") or "")
-                    section = str(stu.get("section") or "A").upper()
-            if not grade or not section:
-                return _no_store_json({
-                    "type": "answer",
-                    "reply": "Please specify the Class and Section for attendance (e.g., 'Mark Class 9 A present today' or 'Mark Raju absent in Class 9 A').",
-                    "highlights": [],
-                    "columns": [],
-                    "rows": [],
-                    "suggested_followups": ["Mark Class 9 A present today", "Today's attendance"],
-                })
-
-        day_info = _resolve_date_day_status(all_attendance, grade, section, date_str)
-        if role == "teacher" and day_info["alreadyMarked"]:
-            err_txt = "Attendance for this date is already submitted and locked. Only the Principal can modify it."
-            return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
-
-        class_students = [
-            s for s in all_students
-            if s.get("grade") == grade
-            and str(s.get("section") or "A").upper() == section
-            and s.get("status", "Active") == "Active"
+        # Working day roll call across ALL permitted sections first
+        scope_students = [
+            s for s in active_students
+            if (not req_grade or _stu_grade(s) == req_grade)
+            and (not req_sec or _stu_section(s) == req_sec)
         ]
-        if not class_students:
+        if not scope_students:
+            scope_desc = _ai_describe_search_scope(scope_students, req_grade, req_sec)
             return _no_store_json({
-                "type": "answer",
-                "reply": f"No active students found in {grade} - Section {section}. Add students first before marking attendance.",
+                "type": "clarify",
+                "reply": f"No active students found in {scope_desc}. Add students first before marking attendance.",
+                "options": [],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
                 "suggested_followups": ["Today's attendance"],
             })
 
-        existing_records = ((day_info["doc"] or {}).get("records") or {}) if (day_info["alreadyMarked"] and not day_info["isHoliday"]) else {}
+        absent_targets = [str(x).strip() for x in (params.get("absent_students") or []) if str(x).strip()]
+        present_targets = [str(x).strip() for x in (params.get("present_students") or []) if str(x).strip()]
         mark_all = _normalize_attendance_status(params.get("mark_all_status"))
 
-        next_records = {}
-        for stu in class_students:
-            adm = str(stu.get("admissionNo") or "").strip().upper()
-            if mark_all:
-                next_records[adm] = mark_all
-            elif day_info["alreadyMarked"] and not day_info["isHoliday"]:
-                prev = _normalize_attendance_status(existing_records.get(adm))
-                next_records[adm] = prev or "Present"
-            else:
-                next_records[adm] = "Present"
-
-        absent_targets = params.get("absent_students") or []
-        present_targets = params.get("present_students") or []
         if not mark_all and not absent_targets and not present_targets:
             return _no_store_json({
-                "type": "answer",
-                "reply": f"Please specify which student(s) in {grade} - Section {section} to mark absent or present, or say 'Mark {grade} {section} present today'.",
+                "type": "clarify",
+                "reply": "Please specify which student(s) to mark absent or present, or say 'Mark everyone present today'.",
+                "options": ["Mark everyone present today"],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
-                "suggested_followups": [f"Mark {grade} {section} present today"],
+                "suggested_followups": ["Mark everyone present today"],
             })
-        unresolved = []
 
-        for q_item in absent_targets:
-            stu, matches = _ai_resolve_student(class_students, query=str(q_item))
-            if matches:
-                return _no_store_json(_ai_format_student_disambiguation(matches, str(q_item)))
-            if not stu:
-                unresolved.append(str(q_item))
-            else:
-                next_records[str(stu.get("admissionNo") or "").strip().upper()] = "Absent"
+        # Resolve every target student across the permitted scope
+        resolved_updates = []  # list of (student_dict, target_status)
+        for target_status, target_list in (("Absent", absent_targets), ("Present", present_targets)):
+            for q_item in target_list:
+                search_res = find_matching_students(
+                    scope_students,
+                    query=q_item,
+                    grade=req_grade,
+                    section=req_sec,
+                )
+                matches = search_res["matches"]
+                if len(matches) == 0:
+                    return _no_store_json(
+                        _ai_format_no_student_match(
+                            q_item,
+                            search_res,
+                            attendance_status=target_status,
+                            date_str=date_str,
+                        )
+                    )
+                if len(matches) > 1:
+                    return _no_store_json(
+                        _ai_format_student_disambiguation(
+                            matches,
+                            q_item,
+                            attendance_status=target_status,
+                            date_str=date_str,
+                        )
+                    )
+                resolved_updates.append((matches[0], target_status))
 
-        for q_item in present_targets:
-            stu, matches = _ai_resolve_student(class_students, query=str(q_item))
-            if matches:
-                return _no_store_json(_ai_format_student_disambiguation(matches, str(q_item)))
-            if not stu:
-                unresolved.append(str(q_item))
-            else:
-                next_records[str(stu.get("admissionNo") or "").strip().upper()] = "Present"
+        # Group active students by (grade, section)
+        students_by_pair = {}
+        for stu in scope_students:
+            pair = (_stu_grade(stu), _stu_section(stu))
+            if pair[0] and pair[1]:
+                students_by_pair.setdefault(pair, []).append(stu)
 
-        if unresolved:
+        if mark_all:
+            affected_pairs = sorted(students_by_pair.keys(), key=lambda p: (ERP_GRADE_ORDER.get(p[0], 999), p[1]))
+        else:
+            pair_set = {(_stu_grade(stu), _stu_section(stu)) for stu, _ in resolved_updates}
+            affected_pairs = sorted(pair_set, key=lambda p: (ERP_GRADE_ORDER.get(p[0], 999), p[1]))
+
+        updates_by_pair = {}
+        for stu, st_val in resolved_updates:
+            pair = (_stu_grade(stu), _stu_section(stu))
+            updates_by_pair.setdefault(pair, {})[_stu_adm(stu)] = (stu, st_val)
+
+        section_updates = []
+        changes = []
+        all_whatsapp_alerts = []
+        total_present = 0
+        total_absent = 0
+
+        for g_item, s_item in affected_pairs:
+            day_info = _resolve_date_day_status(all_attendance, g_item, s_item, date_str)
+            if role == "teacher" and day_info["alreadyMarked"]:
+                err_txt = f"Attendance for {g_item} - Section {s_item} on {date_str} is already submitted and locked. Only the Principal can modify it."
+                return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
+
+            cls_students = students_by_pair.get((g_item, s_item), [])
+            if not cls_students:
+                continue
+
+            existing_records = ((day_info["doc"] or {}).get("records") or {}) if (day_info["alreadyMarked"] and not day_info["isHoliday"]) else {}
+            next_records = {}
+            for stu in cls_students:
+                adm = _stu_adm(stu)
+                if mark_all:
+                    next_records[adm] = mark_all
+                elif day_info["alreadyMarked"] and not day_info["isHoliday"]:
+                    prev = _normalize_attendance_status(existing_records.get(adm))
+                    next_records[adm] = prev or "Present"
+                else:
+                    next_records[adm] = "Present"
+
+            pair_overrides = updates_by_pair.get((g_item, s_item), {})
+            for adm, (stu_obj, target_st) in pair_overrides.items():
+                next_records[adm] = target_st
+
+            p_cnt = sum(1 for v in next_records.values() if v == "Present")
+            a_cnt = sum(1 for v in next_records.values() if v == "Absent")
+            total_present += p_cnt
+            total_absent += a_cnt
+
+            absent_objs = [s for s in cls_students if next_records.get(_stu_adm(s)) == "Absent"]
+            all_whatsapp_alerts.extend(_ai_build_whatsapp_alerts(absent_objs, g_item, s_item, date_str))
+
+            note_mode = (
+                f"All marked {mark_all}"
+                if mark_all and not pair_overrides
+                else (
+                    "Existing section statuses preserved"
+                    if (day_info["alreadyMarked"] and not day_info["isHoliday"])
+                    else "Unmarked today: others marked Present"
+                )
+            )
+            changes.append({
+                "field": f"{g_item} - Sec {s_item} ({date_str})",
+                "before": f"Marked ({len(cls_students)} students)" if day_info["alreadyMarked"] else f"Unmarked ({len(cls_students)} students)",
+                "after": f"{p_cnt} Present, {a_cnt} Absent ({note_mode})",
+            })
+            for adm, (stu_obj, target_st) in pair_overrides.items():
+                prev_st = _normalize_attendance_status(existing_records.get(adm)) if day_info["alreadyMarked"] else "Unmarked"
+                changes.append({
+                    "field": f"{_stu_name(stu_obj)} (Roll {_stu_roll(stu_obj) or '—'}, {g_item} - Sec {s_item})",
+                    "before": prev_st or "Unmarked",
+                    "after": target_st,
+                })
+
+            section_updates.append({
+                "dayType": "working",
+                "grade": g_item,
+                "section": s_item,
+                "date": date_str,
+                "records": next_records,
+            })
+
+        if not section_updates:
             return _no_store_json({
-                "type": "answer",
-                "reply": f"Could not find student(s) {', '.join(unresolved)} in {grade} - Section {section}. Please check the name, roll number, or Admission No.",
+                "type": "clarify",
+                "reply": "No matching class sections were found to update attendance.",
+                "options": [],
                 "highlights": [],
                 "columns": [],
-                "rows": [
-                    [str(s.get("rollNo") or "—"), str(s.get("admissionNo") or ""), str(s.get("studentName") or "")]
-                    for s in class_students[:25]
-                ],
-                "suggested_followups": [f"Mark {grade} {section} present today"],
+                "rows": [],
+                "suggested_followups": ["Today's attendance"],
             })
 
-        present_cnt = sum(1 for v in next_records.values() if v == "Present")
-        absent_cnt = sum(1 for v in next_records.values() if v == "Absent")
-        absent_objs = [s for s in class_students if next_records.get(str(s.get("admissionNo") or "").strip().upper()) == "Absent"]
-        whatsapp_alerts = _ai_build_whatsapp_alerts(absent_objs, grade, section, date_str)
-        alerts_ready = sum(1 for a in whatsapp_alerts if a["hasPhone"])
-
-        changes = [
-            {"field": "Class & Section", "before": "Marked" if day_info["alreadyMarked"] else "Unmarked", "after": f"{grade} - Sec {section} ({date_str})"},
-            {"field": "Roll Call Summary", "before": f"{len(class_students)} students", "after": f"{present_cnt} Present, {absent_cnt} Absent"},
-        ]
-        for stu in class_students:
-            adm = str(stu.get("admissionNo") or "").strip().upper()
-            prev_st = _normalize_attendance_status(existing_records.get(adm)) if day_info["alreadyMarked"] else "Unmarked"
-            new_st = next_records[adm]
-            if absent_targets or present_targets:
-                if prev_st != new_st or new_st == "Absent":
-                    changes.append({"field": f"{stu.get('studentName')} ({adm})", "before": prev_st or "Unmarked", "after": new_st})
-        if absent_objs:
+        alerts_ready = sum(1 for a in all_whatsapp_alerts if a["hasPhone"])
+        if all_whatsapp_alerts:
             changes.append({
                 "field": "WhatsApp Absent Alerts",
                 "before": "—",
-                "after": f"{alerts_ready}/{len(absent_objs)} absent student(s) have parent phone for 1-tap WhatsApp alert",
+                "after": f"{alerts_ready}/{len(all_whatsapp_alerts)} absent student(s) have parent phone for 1-tap WhatsApp alert",
             })
+
+        if len(section_updates) == 1:
+            only_sec = section_updates[0]
+            summary_str = (
+                f"Save attendance for {only_sec['grade']} - Sec {only_sec['section']} ({date_str}): "
+                f"{total_present} Present, {total_absent} Absent"
+            )
+            payload_out = {
+                "dayType": "working",
+                "grade": only_sec["grade"],
+                "section": only_sec["section"],
+                "date": date_str,
+                "records": only_sec["records"],
+                "section_updates": section_updates,
+            }
+            reply_out = f"Here is the attendance plan for {only_sec['grade']} - Section {only_sec['section']} on {date_str}:"
+        else:
+            sec_labels = ", ".join(f"{u['grade']} Sec {u['section']}" for u in section_updates[:6])
+            if len(section_updates) > 6:
+                sec_labels += f" +{len(section_updates) - 6} more"
+            summary_str = f"Save attendance across {len(section_updates)} sections ({sec_labels}) on {date_str}: {total_present} Present, {total_absent} Absent"
+            payload_out = {
+                "dayType": "working",
+                "date": date_str,
+                "section_updates": section_updates,
+            }
+            reply_out = f"Here is the multi-section attendance plan for {date_str} ({len(section_updates)} sections):"
 
         return _no_store_json({
             "type": "action_preview",
-            "reply": f"Here is the attendance plan for {grade} - Section {section} on {date_str}:",
+            "reply": reply_out,
             "action_id": f"act_{uuid.uuid4().hex[:10]}",
             "action_type": "mark_attendance",
-            "summary": f"Save attendance for {grade} - Sec {section} ({date_str}): {present_cnt} Present, {absent_cnt} Absent",
-            "changes": changes[:25],
-            "whatsapp_alerts": whatsapp_alerts,
-            "payload": {
-                "dayType": "working",
-                "grade": grade,
-                "section": section,
-                "date": date_str,
-                "records": next_records,
-            },
+            "summary": summary_str,
+            "changes": changes[:30],
+            "whatsapp_alerts": all_whatsapp_alerts,
+            "payload": payload_out,
         })
 
     # 2. update_marks
@@ -8344,7 +8879,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 "suggested_followups": ["FA-1 marks summary"],
             })
 
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
         active_students = [
             s for s in all_students
             if s.get("status", "Active") == "Active"
@@ -8361,7 +8896,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             if not isinstance(item, dict):
                 continue
             stu_q = str(item.get("student") or params.get("student_query") or params.get("admission_no") or "").strip()
-            stu, matches = _ai_resolve_student(
+            search_res = find_matching_students(
                 active_students,
                 query=stu_q,
                 admission_no=params.get("admission_no"),
@@ -8369,17 +8904,12 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 grade=grade_in,
                 section=sec_in,
             )
-            if matches:
-                return _no_store_json(_ai_format_student_disambiguation(matches, stu_q))
-            if not stu:
-                return _no_store_json({
-                    "type": "answer",
-                    "reply": f"Could not find student '{stu_q}' in your accessible roster. Please provide the exact Admission No. or Class & Section.",
-                    "highlights": [],
-                    "columns": [],
-                    "rows": [],
-                    "suggested_followups": ["List students"],
-                })
+            matches = search_res["matches"]
+            if len(matches) > 1:
+                return _no_store_json(_ai_format_student_disambiguation(matches, stu_q, action_hint=f"Update {exam_name} {params.get('subject') or 'marks'} for"))
+            if not matches:
+                return _no_store_json(_ai_format_no_student_match(stu_q, search_res, action_hint=f"Update {exam_name} marks for"))
+            stu = matches[0]
 
             stu_g = str(stu.get("grade") or "")
             stu_s = str(stu.get("section") or "A").upper()
@@ -8835,8 +9365,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
     # 7. record_fee_payment (Principal Only)
     if action_type == "record_fee_payment":
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
-        stu, matches = _ai_resolve_student(
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
+        search_res = find_matching_students(
             all_students,
             query=params.get("student_query"),
             admission_no=params.get("admission_no"),
@@ -8844,17 +9374,22 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
             section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
         )
-        if matches:
-            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no")))
-        if not stu:
+        matches = search_res["matches"]
+        if len(matches) > 1:
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Record fee payment for"))
+        if not matches:
+            if params.get("student_query") or params.get("admission_no") or params.get("roll_no"):
+                return _no_store_json(_ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Record fee payment for"))
             return _no_store_json({
-                "type": "answer",
+                "type": "clarify",
                 "reply": "Please specify which student is paying the fee (name or Admission No., e.g. 'Record ₹5000 Tuition Fee for VBHS-2601').",
+                "options": [],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
                 "suggested_followups": ["Class-wise pending fees"],
             })
+        stu = matches[0]
 
         try:
             amount = round(float(params.get("amount") or 0), 2)
@@ -8916,8 +9451,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
     # 7b. update_fee (Principal Only: edit/delete receipt or update fee structure/concession)
     if action_type in ("update_fee", "fee_structure"):
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
-        stu, matches = _ai_resolve_student(
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
+        search_res = find_matching_students(
             all_students,
             query=params.get("student_query"),
             admission_no=params.get("admission_no"),
@@ -8925,9 +9460,12 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
             section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
         )
-        if matches:
+        matches = search_res["matches"]
+        if len(matches) > 1:
             return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Update fee for"))
-        if not stu:
+        if not matches:
+            if params.get("student_query") or params.get("admission_no") or params.get("roll_no"):
+                return _no_store_json(_ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Update fee for"))
             return _no_store_json({
                 "type": "clarify",
                 "reply": "Which student's fee or receipt would you like to update? Please provide the student name or Admission No.",
@@ -8937,6 +9475,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 "rows": [],
                 "suggested_followups": ["Class-wise pending fees"],
             })
+        stu = matches[0]
 
         fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
         adm_no = str(stu.get("admissionNo") or "").strip().upper()
@@ -9097,7 +9636,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 "suggested_followups": ["Add student Ravi Kumar to Class 7 A, male, phone 9876543210"],
             })
 
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
         adm_no = str(params.get("admission_no") or "").strip().upper() or _next_admission_no(all_students)
         if any(str(s.get("admissionNo") or "").strip().upper() == adm_no for s in all_students):
             return _no_store_json({
@@ -9152,8 +9691,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
     # 9. delete_student (Principal Only)
     if action_type == "delete_student":
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
-        stu, matches = _ai_resolve_student(
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
+        search_res = find_matching_students(
             all_students,
             query=params.get("student_query"),
             admission_no=params.get("admission_no"),
@@ -9161,9 +9700,12 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
             section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
         )
-        if matches:
+        matches = search_res["matches"]
+        if len(matches) > 1:
             return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Delete student"))
-        if not stu:
+        if not matches:
+            if params.get("student_query") or params.get("admission_no") or params.get("roll_no"):
+                return _no_store_json(_ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Delete student"))
             return _no_store_json({
                 "type": "clarify",
                 "reply": "Which student would you like to delete? Please provide their Admission No. or full name.",
@@ -9173,6 +9715,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 "rows": [],
                 "suggested_followups": ["List all students"],
             })
+        stu = matches[0]
 
         adm_no = str(stu.get("admissionNo") or "").strip().upper()
         snapshot_items = [
@@ -9196,8 +9739,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
     # 10. update_student / update_student_details (Principal Only)
     if action_type in ("update_student", "update_student_details"):
-        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
-        stu, matches = _ai_resolve_student(
+        all_students = _sort_erp_students([_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)])
+        search_res = find_matching_students(
             all_students,
             query=params.get("student_query"),
             admission_no=params.get("admission_no"),
@@ -9205,9 +9748,12 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
             section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
         )
-        if matches:
+        matches = search_res["matches"]
+        if len(matches) > 1:
             return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Update student"))
-        if not stu:
+        if not matches:
+            if params.get("student_query") or params.get("admission_no") or params.get("roll_no"):
+                return _no_store_json(_ai_format_no_student_match(params.get("student_query") or params.get("admission_no") or params.get("roll_no"), search_res, action_hint="Update student"))
             return _no_store_json({
                 "type": "clarify",
                 "reply": "Which student would you like to update? Please provide the student name, roll number, or Admission No.",
@@ -9217,6 +9763,7 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 "rows": [],
                 "suggested_followups": ["List all students"],
             })
+        stu = matches[0]
 
         raw_updates = dict(params.get("student_updates") if isinstance(params.get("student_updates"), dict) else {})
         # Also pick up top-level params if Gemini populated them instead of student_updates
@@ -9290,6 +9837,42 @@ def _ai_prepare_write_preview(user, plan, raw_message):
     })
 
 
+def _ai_extract_history_candidates(history):
+    """Extract student labels from the most recent assistant disambiguation message in history."""
+    if not isinstance(history, list):
+        return []
+    for item in reversed(history):
+        if not isinstance(item, dict):
+            continue
+        role_raw = str(item.get("role") or "").strip().lower()
+        if role_raw not in ("assistant", "model"):
+            continue
+
+        extracted = []
+        opts = item.get("options") if isinstance(item.get("options"), list) else []
+        for opt in opts:
+            opt_s = str(opt or "").strip()
+            if re.search(r"\b(?:all of them|them all)\b", opt_s, re.IGNORECASE):
+                continue
+            m_opt = re.match(r"^(?:Mark|Set)\s+(.+?)\s+(?:absent|present)\b", opt_s, re.IGNORECASE)
+            if m_opt:
+                extracted.append(m_opt.group(1).strip())
+        if extracted:
+            return extracted
+
+        txt = str(item.get("text") or item.get("content") or "")
+        for line in txt.splitlines():
+            m_line = re.match(r"^\s*\d+\.\s+(.+?)\s+—\s+Roll\s+([^(\n]+?)\s*\(([^)]+)\)\s*$", line.strip())
+            if m_line:
+                name_p = m_line.group(1).strip()
+                roll_p = m_line.group(2).strip()
+                cls_sec_p = m_line.group(3).replace(" - Sec ", " ").strip()
+                extracted.append(f"{name_p} (Roll {roll_p}, {cls_sec_p})")
+        if extracted:
+            return extracted
+    return []
+
+
 @app.route("/api/erp/ai-assistant", methods=["POST"])
 def erp_ai_assistant_route():
     user = verify_erp_token()
@@ -9315,15 +9898,35 @@ def erp_ai_assistant_route():
     settings = load_settings()
     api_key = _resolve_gemini_api_key(settings)
 
+    # Support follow-ups like "check remaining sections" / "search all sections"
+    effective_message = message
+    clear_section_filter = False
+    clear_grade_filter = False
+    low_msg = message.lower()
+    if re.search(r"\b(?:check|search|try|look(?:\s+in)?)\s+(?:the\s+)?(?:remaining|other|all)\s+(?:sections?|classes?)\b|\b(?:remaining|all)\s+sections?\b", low_msg):
+        clear_section_filter = True
+        if "class" in low_msg:
+            clear_grade_filter = True
+        for h_item in reversed(history):
+            if not isinstance(h_item, dict):
+                continue
+            if str(h_item.get("role") or "").strip().lower() == "user":
+                cand_msg = str(h_item.get("text") or h_item.get("content") or "").strip()
+                if cand_msg and not re.search(r"\b(?:remaining|other|all)\s+(?:sections?|classes?)\b", cand_msg.lower()):
+                    effective_message = cand_msg
+                    break
+
     plan = None
     gemini_error_reason = ""
+    came_from_gemini = False
     if api_key:
         try:
             sys_prompt = _ai_build_system_instruction(user, today_ist)
-            raw_ai_text, _ = _call_erp_ai_gemini(api_key, sys_prompt, history, message)
+            raw_ai_text, _ = _call_erp_ai_gemini(api_key, sys_prompt, history, effective_message)
             parsed = _ai_extract_json_object(raw_ai_text)
             if isinstance(parsed, dict) and parsed.get("intent"):
                 plan = parsed
+                came_from_gemini = True
             else:
                 gemini_error_reason = "AI planner returned non-JSON output"
                 print(f"ERP AI Gemini malformed output fallback triggered.")
@@ -9331,11 +9934,47 @@ def erp_ai_assistant_route():
             gemini_error_reason = _sanitize_error_reason(e, api_key)
             print(f"ERP AI Gemini fallback triggered: {gemini_error_reason}")
 
+    fallback_plan = _ai_fallback_plan(effective_message, user, today_ist)
     if plan is None:
-        plan = _ai_fallback_plan(message, user, today_ist)
+        plan = fallback_plan
+    elif came_from_gemini:
+        # Never let Gemini prematurely ask for class/section/date before searching Firestore
+        if str(plan.get("intent") or "").lower() == "clarify" and str(fallback_plan.get("intent") or "") in ("read", "write"):
+            clar_reply = str(plan.get("reply") or "").lower()
+            if any(k in clar_reply for k in ("class", "section", "which date", "what date", "specify")):
+                plan = fallback_plan
+                came_from_gemini = False
+
+    # Prevent hallucinated section/grade from narrowing searches when user omitted them
+    params_obj = plan.setdefault("params", {}) if isinstance(plan, dict) else {}
+    if isinstance(params_obj, dict):
+        txt_grade, txt_sec = _ai_extract_grade_section_from_text(effective_message)
+        if clear_section_filter:
+            params_obj["section"] = ""
+        elif came_from_gemini and not txt_sec and not re.search(r"\bmy\s+section\b", effective_message, re.IGNORECASE):
+            params_obj["section"] = ""
+        if clear_grade_filter:
+            params_obj["grade"] = ""
+        elif came_from_gemini and not txt_grade and not re.search(r"\bmy\s+(?:class|section)\b", effective_message, re.IGNORECASE):
+            params_obj["grade"] = ""
+
+        # Resolve "Mark ALL of them absent/present today" from recent disambiguation history
+        for list_key in ("absent_students", "present_students"):
+            cur_list = params_obj.get(list_key)
+            if isinstance(cur_list, list) and any(
+                x == "__ALL_FROM_HISTORY__" or re.fullmatch(r"(?:all\s+of\s+them|them\s+all)", str(x or "").strip(), re.IGNORECASE)
+                for x in cur_list
+            ):
+                hist_cands = _ai_extract_history_candidates(history)
+                if hist_cands:
+                    params_obj[list_key] = hist_cands
+                    params_obj["grade"] = ""
+                    params_obj["section"] = ""
+                else:
+                    params_obj[list_key] = []
 
     # Strict RBAC validation (runs regardless of Gemini output)
-    rbac_err = _ai_check_teacher_rbac(user, plan, message)
+    rbac_err = _ai_check_teacher_rbac(user, plan, effective_message)
     if rbac_err:
         return _no_store_json({"error": rbac_err[0], "reply": rbac_err[0], "type": "forbidden"}, rbac_err[1])
 
@@ -9408,9 +10047,9 @@ def erp_ai_assistant_route():
         })
 
     if intent == "write":
-        return _ai_prepare_write_preview(user, plan, message)
+        return _ai_prepare_write_preview(user, plan, effective_message)
 
-    return _no_store_json(_ai_handle_read_query(user, plan, message))
+    return _no_store_json(_ai_handle_read_query(user, plan, effective_message))
 
 
 @app.route("/api/erp/ai-assistant/confirm", methods=["POST"])
@@ -9443,7 +10082,7 @@ def erp_ai_assistant_confirm_route():
 
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
-    # 1. Execute mark_attendance
+    # 1. Execute mark_attendance (supports single-section payload AND multi-section section_updates)
     if action_type == "mark_attendance":
         day_type = str(payload.get("dayType") or "working").strip().lower()
         if day_type not in ("working", "holiday"):
@@ -9456,27 +10095,27 @@ def erp_ai_assistant_confirm_route():
         if apply_all and role != "principal":
             return _no_store_json({"error": "Only Principal can apply a holiday to all classes."}, 403)
 
-        grade, section, access_err = _resolve_grade_section_for_user(
-            user, payload.get("grade"), payload.get("section"), default_grade="", default_section="A"
-        )
-        if access_err:
-            return _no_store_json(access_err[0], access_err[1])
-        if not apply_all and (not grade or not section):
-            return _no_store_json({"error": "Valid grade and section are required."}, 400)
-
         try:
             existing_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
         except RuntimeError as e:
             return _no_store_json({"error": str(e)}, 500)
 
         if day_type == "holiday":
+            grade, section, access_err = _resolve_grade_section_for_user(
+                user, payload.get("grade"), payload.get("section"), default_grade="", default_section="A"
+            )
+            if access_err:
+                return _no_store_json(access_err[0], access_err[1])
+            if not apply_all and (not grade or not section):
+                return _no_store_json({"error": "Valid grade and section are required."}, 400)
+
             holiday_reason = str(payload.get("holidayReason") or "").strip() or "School Holiday"
             target_pairs = {(grade, section)}
             if apply_all:
-                all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+                all_students = [_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)]
                 for stu in all_students:
-                    sg = _normalize_erp_grade(stu.get("grade"))
-                    ss = _normalize_erp_section(stu.get("section"))
+                    sg = _stu_grade(stu)
+                    ss = _stu_section(stu)
                     if sg and ss:
                         target_pairs.add((sg, ss))
             elif role == "teacher":
@@ -9514,63 +10153,97 @@ def erp_ai_assistant_confirm_route():
                 "refresh_targets": ["attendance"],
             })
 
-        existing_day = _resolve_date_day_status(existing_attendance, grade, section, date_str)
-        if role == "teacher" and existing_day["alreadyMarked"]:
-            return _no_store_json({"error": "Attendance for this date is already submitted and locked. Only the Principal can modify it."}, 403)
+        section_updates = payload.get("section_updates")
+        if not isinstance(section_updates, list) or not section_updates:
+            section_updates = [{
+                "grade": payload.get("grade"),
+                "section": payload.get("section"),
+                "date": date_str,
+                "records": payload.get("records"),
+            }]
 
-        raw_records = payload.get("records")
-        if not isinstance(raw_records, dict) or not raw_records:
-            return _no_store_json({"error": "records map is required."}, 400)
+        all_students = [_ai_normalize_student_dict(s) for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)]
+        students_by_adm = {_normalize_adm(_stu_adm(s)): s for s in all_students if _stu_adm(s)}
+        docs_to_save = {}
+        all_whatsapp_alerts = []
+        total_present = 0
+        total_absent = 0
+        saved_labels = []
 
-        all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
-        students_by_adm = {_normalize_adm(s.get("admissionNo")): s for s in all_students if s.get("admissionNo")}
-        normalized_records = {}
-        absent_objs = []
-        for adm_key, raw_st in raw_records.items():
-            adm_no = _normalize_adm(adm_key)
-            if raw_st not in ("Present", "Absent"):
-                return _no_store_json({"error": f"Invalid status '{raw_st}'."}, 400)
-            stu = students_by_adm.get(adm_no)
-            if not stu:
-                return _no_store_json({"error": f"Student {adm_no} not found."}, 404)
-            scope_err = _verify_student_class_scope(user, stu, grade, section)
-            if scope_err:
-                return _no_store_json(scope_err[0], scope_err[1])
-            canon_adm = str(stu.get("admissionNo") or adm_no).strip().upper()
-            normalized_records[canon_adm] = raw_st
-            if raw_st == "Absent":
-                absent_objs.append(stu)
+        for sec_item in section_updates:
+            if not isinstance(sec_item, dict):
+                continue
+            item_date = _normalize_attendance_date(sec_item.get("date")) or date_str
+            grade, section, access_err = _resolve_grade_section_for_user(
+                user, sec_item.get("grade"), sec_item.get("section"), default_grade="", default_section=""
+            )
+            if access_err:
+                return _no_store_json(access_err[0], access_err[1])
+            if not grade or not section:
+                return _no_store_json({"error": "Valid grade and section are required."}, 400)
 
-        doc_id = _attendance_doc_id(date_str, grade, section)
-        attendance_doc = {
-            "id": doc_id,
-            "grade": grade,
-            "section": section,
-            "date": date_str,
-            "dayType": "working",
-            "holidayReason": "",
-            "records": normalized_records,
-            "markedBy": user.get("username", ""),
-            "markedByName": user.get("name", user.get("username", "")),
-            "updatedAt": now_iso,
-        }
-        _save_erp_doc("erp_attendance", ERP_ATTENDANCE_TMP_FILE, doc_id, attendance_doc)
-        _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{date_str}")
+            existing_day = _resolve_date_day_status(existing_attendance, grade, section, item_date)
+            if role == "teacher" and existing_day["alreadyMarked"]:
+                return _no_store_json({"error": f"Attendance for {grade} - Section {section} on {item_date} is already submitted and locked. Only the Principal can modify it."}, 403)
 
-        present_cnt = sum(1 for v in normalized_records.values() if v == "Present")
-        absent_cnt = sum(1 for v in normalized_records.values() if v == "Absent")
+            raw_records = sec_item.get("records")
+            if not isinstance(raw_records, dict) or not raw_records:
+                return _no_store_json({"error": f"records map is required for {grade} - Section {section}."}, 400)
+
+            normalized_records = {}
+            absent_objs = []
+            for adm_key, raw_st in raw_records.items():
+                adm_no = _normalize_adm(adm_key)
+                if raw_st not in ("Present", "Absent"):
+                    return _no_store_json({"error": f"Invalid status '{raw_st}'."}, 400)
+                stu = students_by_adm.get(adm_no)
+                if not stu:
+                    return _no_store_json({"error": f"Student {adm_no} not found."}, 404)
+                scope_err = _verify_student_class_scope(user, stu, grade, section)
+                if scope_err:
+                    return _no_store_json(scope_err[0], scope_err[1])
+                canon_adm = _stu_adm(stu)
+                normalized_records[canon_adm] = raw_st
+                if raw_st == "Absent":
+                    absent_objs.append(stu)
+
+            doc_id = _attendance_doc_id(item_date, grade, section)
+            docs_to_save[doc_id] = {
+                "id": doc_id,
+                "grade": grade,
+                "section": section,
+                "date": item_date,
+                "dayType": "working",
+                "holidayReason": "",
+                "records": normalized_records,
+                "markedBy": user.get("username", ""),
+                "markedByName": user.get("name", user.get("username", "")),
+                "updatedAt": now_iso,
+            }
+            _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{item_date}")
+
+            total_present += sum(1 for v in normalized_records.values() if v == "Present")
+            total_absent += sum(1 for v in normalized_records.values() if v == "Absent")
+            saved_labels.append(f"{grade} - Sec {section}")
+            all_whatsapp_alerts.extend(_ai_build_whatsapp_alerts(absent_objs, grade, section, item_date))
+
+        if not docs_to_save:
+            return _no_store_json({"error": "No valid section attendance updates provided."}, 400)
+
+        _batch_save_erp_docs("erp_attendance", ERP_ATTENDANCE_TMP_FILE, docs_to_save)
+        target_summary = saved_labels[0] if len(saved_labels) == 1 else f"{len(saved_labels)} sections ({', '.join(saved_labels[:5])})"
         _log_audit_event(
             "ATTENDANCE_SAVE",
             user,
-            target=f"{grade} - Sec {section} ({date_str})",
-            details={"total": len(normalized_records), "present": present_cnt, "absent": absent_cnt, "actionId": action_id},
+            target=f"{target_summary} ({date_str})",
+            details={"sections": saved_labels, "present": total_present, "absent": total_absent, "actionId": action_id},
             source="ai_assistant",
         )
         return _no_store_json({
             "ok": True,
-            "message": f"Saved attendance for {grade} - Sec {section} ({date_str}): {present_cnt} Present, {absent_cnt} Absent.",
+            "message": f"Saved attendance for {target_summary} ({date_str}): {total_present} Present, {total_absent} Absent.",
             "refresh_targets": ["attendance"],
-            "whatsapp_alerts": _ai_build_whatsapp_alerts(absent_objs, grade, section, date_str),
+            "whatsapp_alerts": all_whatsapp_alerts,
         })
 
     # 2. Execute update_marks
