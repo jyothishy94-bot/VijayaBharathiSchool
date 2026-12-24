@@ -6125,17 +6125,29 @@ def erp_exams_progress_route(admission_no):
 
 _AI_PRINCIPAL_ONLY_WRITE_ACTIONS = {
     "post_notice",
+    "edit_notice",
     "delete_notice",
+    "delete_all_notices",
+    "add_student",
+    "update_student",
+    "update_student_details",
+    "delete_student",
     "update_vacancies",
     "toggle_admissions",
     "record_fee_payment",
-    "update_student_details",
+    "update_fee",
     "fee_structure",
     "manage_teachers",
     "manage_admissions",
 }
 
 _AI_TEACHER_ALLOWED_WRITE_ACTIONS = {"mark_attendance", "update_marks"}
+
+_AI_DESTRUCTIVE_ACTIONS = {
+    "delete_notice",
+    "delete_all_notices",
+    "delete_student",
+}
 
 _AI_READ_QUERY_TYPES = {
     "attendance_today",
@@ -6148,7 +6160,10 @@ _AI_READ_QUERY_TYPES = {
     "fees_pending",
     "fees_student",
     "students_lookup",
+    "student_lookup",
+    "student_filter",
     "notices_list",
+    "list_notices",
     "seats_status",
     "admissions_status",
     "school_overview",
@@ -6250,7 +6265,7 @@ def _ai_extract_json_object(raw_text):
 def _call_erp_ai_gemini(api_key, system_instruction, history, user_message):
     contents = []
     if isinstance(history, list):
-        for item in history[-8:]:
+        for item in history[-6:]:
             if not isinstance(item, dict):
                 continue
             txt = str(item.get("text") or item.get("content") or "").strip()
@@ -6329,6 +6344,40 @@ def _call_erp_ai_gemini(api_key, system_instruction, history, user_message):
     raise RuntimeError(last_error or "Gemini classification failed")
 
 
+def _ai_build_live_context_summary(user):
+    """Build compact live class/section & notice titles summary for Gemini planning."""
+    role = user.get("role", "teacher")
+    sections_summary = "Unavailable"
+    notices_summary = "None"
+
+    try:
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        pair_counts = {}
+        for s in students:
+            if s.get("status", "Active") != "Active":
+                continue
+            if role == "teacher" and _check_teacher_class_access(user, s.get("grade"), s.get("section")):
+                continue
+            key = f"{s.get('grade', '')} - {str(s.get('section') or 'A').upper()}"
+            pair_counts[key] = pair_counts.get(key, 0) + 1
+        if pair_counts:
+            sections_summary = ", ".join(f"{k} ({v})" for k, v in sorted(pair_counts.items())[:25])
+    except Exception:
+        pass
+
+    try:
+        notices = load_notices()
+        if notices:
+            notices_summary = " | ".join(
+                f"{idx}. [{n.get('date', '')} | {n.get('category', 'CIRCULAR')}] {n.get('title', '')}"
+                for idx, n in enumerate(notices[:12], start=1)
+            )
+    except Exception:
+        pass
+
+    return sections_summary, notices_summary
+
+
 def _ai_build_system_instruction(user, today_ist):
     try:
         today_dt = datetime.datetime.strptime(today_ist, "%Y-%m-%d")
@@ -6344,12 +6393,15 @@ def _ai_build_system_instruction(user, today_ist):
         if role == "principal"
         else f"STRICTLY SCOPED TEACHER ({_ai_teacher_scope_label(user)})"
     )
+    sections_summary, notices_summary = _ai_build_live_context_summary(user)
 
     return (
         "You are the ERP AI Command & Data Planner for Vijaya Bharathi English Medium High School.\n"
         "You understand English, Telugu (తెలుగు), and Tenglish (Romanized Telugu like 'ee roju attendance entha', 'raju absent pettu', 'admissions close cheyyi').\n"
         f"Current User Role: {role} | Access Scope: {scope_desc}\n"
         f"Today (IST): {today_ist} | Yesterday: {yesterday_ist} | Tomorrow: {tomorrow_ist} | Current Month: {today_ist[:7]}\n"
+        f"Active Classes & Sections (with student counts): {sections_summary}\n"
+        f"Current Live Notices (1-based index): {notices_summary}\n"
         f"Valid Classes: {', '.join(VALID_CLASSES)}\n"
         "Valid Sections: A, B, C, D\n"
         f"Valid Exams: {', '.join(DEFAULT_EXAM_NAMES)}\n"
@@ -6360,35 +6412,39 @@ def _ai_build_system_instruction(user, today_ist):
         "CRITICAL RULES:\n"
         "1. Output ONLY a single valid JSON object. No markdown fences, no commentary outside JSON.\n"
         "2. NEVER invent numbers, student names, marks, or fee balances—only classify the intent and extract structured parameters.\n"
-        "3. If user is 'teacher' and asks to modify fees, fee structure, notices, seats/vacancies, admissions toggle, student records, teacher accounts/passwords, or read/write ANY class/section outside their assigned scope, set intent='forbidden' with a clear explanation in 'reply'.\n"
+        "3. If user is 'teacher' and asks to modify fees, notices, student accounts/profiles, seats/vacancies, admissions toggle, teacher accounts/passwords, or read/write ANY class/section outside their assigned scope, set intent='forbidden' with a clear explanation in 'reply'.\n"
         "4. If user is greeting or asking what you can do, set intent='chat' with a warm reply matching their language (English/Telugu/Tenglish).\n"
-        "5. Classify data questions as intent='read' with query_type in:\n"
+        "5. If user asks to edit/delete/update something or look up a student, and a required detail is missing (e.g., 'edit Ravi's phone number' without the new number), set intent='clarify' and ask a direct follow-up question in 'reply'.\n"
+        "6. Classify specific data questions as intent='read' with query_type in:\n"
         "   attendance_today, attendance_summary, attendance_below_threshold, attendance_student,\n"
         "   marks_summary, marks_student, fees_summary, fees_pending, fees_student,\n"
-        "   students_lookup, notices_list, seats_status, admissions_status, school_overview.\n"
-        "6. Classify state-changing commands as intent='write' with action_type in:\n"
-        "   mark_attendance, update_marks, post_notice, delete_notice,\n"
-        "   update_vacancies, toggle_admissions, record_fee_payment, update_student_details.\n"
-        "7. Always normalize dates to YYYY-MM-DD, month to YYYY-MM, class to 'Class 1'..'Class 10'/'LKG'/'UKG', section to A/B/C/D.\n\n"
+        "   student_lookup, student_filter, list_notices, seats_status, admissions_status, school_overview.\n"
+        "   IMPORTANT: ONLY use 'school_overview' when the user explicitly asks for an overall school/class overview or summary!\n"
+        "7. Classify state-changing commands as intent='write' with action_type in:\n"
+        "   mark_attendance, update_marks, post_notice, edit_notice, delete_notice, delete_all_notices,\n"
+        "   add_student, update_student, delete_student, update_vacancies, toggle_admissions,\n"
+        "   record_fee_payment, update_fee.\n"
+        "8. Always normalize dates to YYYY-MM-DD, month to YYYY-MM, class to 'Class 1'..'Class 10'/'LKG'/'UKG', section to A/B/C/D.\n\n"
         "JSON Schema:\n"
         "{\n"
-        '  "intent": "read" | "write" | "chat" | "forbidden",\n'
+        '  "intent": "read" | "write" | "clarify" | "chat" | "forbidden",\n'
         '  "query_type": "<one of read query types or empty string>",\n'
         '  "action_type": "<one of write action types or empty string>",\n'
         '  "params": {\n'
         '    "grade": "", "section": "", "date": "", "month": "", "all_time": false, "threshold": 75,\n'
-        '    "student_query": "", "admission_no": "", "roll_no": "",\n'
+        '    "student_query": "", "admission_no": "", "roll_no": "", "phone": "", "gender": "", "missing_phone": false, "count_only": false,\n'
         '    "exam_name": "", "subject": "",\n'
         '    "absent_students": [], "present_students": [], "mark_all_status": "",\n'
         '    "day_type": "working", "holiday_reason": "", "apply_all_classes": false,\n'
         '    "marks_updates": [{"student": "", "subject": "", "examScore": null, "internalScore": null, "score": null, "absent": false}],\n'
-        '    "notice_title": "", "notice_description": "", "notice_category": "CIRCULAR", "notice_date": "", "notice_id": "",\n'
+        '    "notice_title": "", "notice_description": "", "notice_category": "CIRCULAR", "notice_date": "", "notice_id": "", "notice_index": null, "notice_indices": [], "new_title": "",\n'
         '    "seats": null, "seat_status": "", "iit_total": null, "is_iit": false,\n'
         '    "admissions_open": null, "admissions_closed_message": "",\n'
-        '    "amount": null, "fee_head": "Tuition Fee", "payment_mode": "Cash", "remarks": "",\n'
+        '    "amount": null, "total_fee": null, "concession": null, "fee_head": "Tuition Fee", "payment_mode": "Cash", "remarks": "", "receipt_no": "", "delete_receipt": false,\n'
+        '    "student_name": "", "guardian_name": "", "birth_date": "", "address": "",\n'
         '    "student_updates": {}\n'
         "  },\n"
-        '  "reply": "Short response in user language (used for chat/forbidden/intro)",\n'
+        '  "reply": "Short response in user language (used for chat/clarify/forbidden)",\n'
         '  "suggested_followups": ["short followup 1", "short followup 2"]\n'
         "}"
     )
@@ -6452,6 +6508,10 @@ def _ai_fallback_plan(message, user, today_ist):
         "student_query": "",
         "admission_no": adm_no,
         "roll_no": "",
+        "phone": "",
+        "gender": "",
+        "missing_phone": False,
+        "count_only": False,
         "exam_name": exam_name or "FA-1",
         "subject": subject,
         "absent_students": [],
@@ -6466,6 +6526,9 @@ def _ai_fallback_plan(message, user, today_ist):
         "notice_category": "CIRCULAR",
         "notice_date": date_val,
         "notice_id": "",
+        "notice_index": None,
+        "notice_indices": [],
+        "new_title": "",
         "seats": None,
         "seat_status": "",
         "iit_total": None,
@@ -6473,9 +6536,17 @@ def _ai_fallback_plan(message, user, today_ist):
         "admissions_open": None,
         "admissions_closed_message": "",
         "amount": None,
+        "total_fee": None,
+        "concession": None,
         "fee_head": "IIT Fee" if "iit fee" in low else "Tuition Fee",
         "payment_mode": "UPI" if "upi" in low else ("Bank Transfer" if "bank" in low else ("Cheque" if "cheque" in low else "Cash")),
         "remarks": "",
+        "receipt_no": "",
+        "delete_receipt": False,
+        "student_name": "",
+        "guardian_name": "",
+        "birth_date": "",
+        "address": "",
         "student_updates": {},
     }
 
@@ -6491,7 +6562,7 @@ def _ai_fallback_plan(message, user, today_ist):
                 "Ask me about attendance, marks, fees, students, notices, or request updates in English, Telugu, or Tenglish."
             ).strip(),
             "suggested_followups": (
-                ["Today's attendance", "Class-wise pending fees", "Live notices", "Seat availability"]
+                ["Today's attendance", "List all notices", "Class-wise pending fees", "Close admissions"]
                 if role == "principal"
                 else ["Today's attendance in my class", "Students below 75% in my class", "Mark my section present today"]
             ),
@@ -6521,12 +6592,58 @@ def _ai_fallback_plan(message, user, today_ist):
             "suggested_followups": [],
         }
 
-    # Post / Delete Notice
-    if any(k in low for k in ("notice", "circular")) and any(k in low for k in ("delete", "remove")):
-        title_part = re.sub(r"^.*?\b(?:delete|remove)\s+(?:the\s+)?(?:notice|circular)\b[:\-\s]*", "", raw, flags=re.IGNORECASE).strip()
-        params["notice_title"] = title_part
+    # Delete ALL Notices
+    if (
+        any(k in low for k in ("notice", "notices", "circular", "circulars"))
+        and any(k in low for k in ("delete all", "remove all", "clear all", "clear notices", "delete every", "wipe notices"))
+    ):
+        return {"intent": "write", "query_type": "", "action_type": "delete_all_notices", "params": params, "reply": "", "suggested_followups": []}
+
+    # Edit Notice
+    if any(k in low for k in ("notice", "circular")) and any(k in low for k in ("edit", "update", "change", "modify")):
+        idx_m = re.search(r"\b(?:notice|circular)\s*#?\s*(\d+)\b", raw, re.IGNORECASE)
+        if idx_m:
+            params["notice_index"] = int(idx_m.group(1))
+        if ":" in raw:
+            left, right = raw.split(":", 1)
+            if not idx_m:
+                kw = re.sub(r"^.*?\b(?:edit|update|change|modify)\s+(?:the\s+)?(?:notice|circular)\b", "", left, flags=re.IGNORECASE).strip(" :-\"'")
+                if kw:
+                    params["notice_title"] = kw
+            parts = [p.strip() for p in re.split(r"\s*[-–|]\s*", right.strip(), maxsplit=1) if p.strip()]
+            if len(parts) > 1:
+                params["new_title"] = parts[0][:80]
+                params["notice_description"] = parts[1]
+            elif parts:
+                params["notice_description"] = parts[0]
+        else:
+            to_m = re.search(r"\b(?:edit|update|change|modify)\s+(?:the\s+)?(?:notice|circular)\s+(.+?)\s+(?:to|with)\s+(.+)$", raw, re.IGNORECASE)
+            if to_m:
+                target_tok = to_m.group(1).strip(" #\"'")
+                if target_tok.isdigit():
+                    params["notice_index"] = int(target_tok)
+                else:
+                    params["notice_title"] = target_tok
+                params["notice_description"] = to_m.group(2).strip()
+            elif not idx_m:
+                kw = re.sub(r"^.*?\b(?:edit|update|change|modify)\s+(?:the\s+)?(?:notice|circular)\b", "", raw, flags=re.IGNORECASE).strip(" :-\"'")
+                if kw:
+                    params["notice_title"] = kw
+        return {"intent": "write", "query_type": "", "action_type": "edit_notice", "params": params, "reply": "", "suggested_followups": []}
+
+    # Delete Notice (single or multiple by index/keyword)
+    if any(k in low for k in ("notice", "notices", "circular", "circulars")) and any(k in low for k in ("delete", "remove")):
+        after_kw = re.sub(r"^.*?\b(?:delete|remove)\s+(?:the\s+)?(?:notices?|circulars?)\b[:\-\s]*", "", raw, flags=re.IGNORECASE).strip()
+        idx_nums = [int(n) for n in re.findall(r"\b(\d+)\b", after_kw)] if after_kw and re.fullmatch(r"[\d\s,#and]+", after_kw, re.IGNORECASE) else []
+        if idx_nums:
+            params["notice_indices"] = idx_nums
+            if len(idx_nums) == 1:
+                params["notice_index"] = idx_nums[0]
+        else:
+            params["notice_title"] = after_kw.strip(" \"'")
         return {"intent": "write", "query_type": "", "action_type": "delete_notice", "params": params, "reply": "", "suggested_followups": []}
 
+    # Post Notice
     if any(k in low for k in ("notice", "circular")) and any(k in low for k in ("post", "publish", "add", "create", "issue", "send", "pettu", "veyyi")):
         if "holiday" in low or "selavu" in low:
             params["notice_category"] = "HOLIDAY"
@@ -6586,7 +6703,11 @@ def _ai_fallback_plan(message, user, today_ist):
                 params["seats"] = val
         return {"intent": "write", "query_type": "", "action_type": "update_vacancies", "params": params, "reply": "", "suggested_followups": []}
 
-    # Fee payment / structure
+    # Fee payment / receipt edit-delete / fee structure update
+    rcp_m = re.search(r"\b(RCP[-_]?[A-Za-z0-9-]+)\b", raw, re.IGNORECASE)
+    if rcp_m:
+        params["receipt_no"] = rcp_m.group(1).upper()
+
     fee_write_verbs = (
         "collect", "record", "pay", "paid", "add", "receive",
         "set", "update", "modify", "edit", "change", "delete", "remove",
@@ -6602,15 +6723,28 @@ def _ai_fallback_plan(message, user, today_ist):
             )
         )
     ):
-        if any(k in low for k in ("structure", "concession", "waive", "discount")) or "set " in low:
-            return {"intent": "write", "query_type": "", "action_type": "fee_structure", "params": params, "reply": "", "suggested_followups": []}
-        amt_m = re.search(r"(?:₹|rs\.?\s*|amount\s+)?(\d+(?:\.\d{1,2})?)", low)
+        is_edit_or_del = (
+            bool(params["receipt_no"])
+            or any(k in low for k in ("structure", "concession", "waive", "discount", "edit", "update", "modify", "change", "delete", "remove", "adjust"))
+            or "set " in low
+        )
+        amt_m = re.search(r"(?:₹|rs\.?\s*|amount\s+|to\s+)(\d+(?:\.\d{1,2})?)", low)
         if amt_m:
             params["amount"] = float(amt_m.group(1))
         if not adm_no:
-            for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40}?)(?:\s+to\b|$)", raw, re.IGNORECASE)
+            for_m = re.search(r"\bfor\s+([A-Za-z0-9][A-Za-z0-9\s.#-]{0,40}?)(?:\s+to\b|$)", raw, re.IGNORECASE)
             if for_m:
                 params["student_query"] = for_m.group(1).strip()
+
+        if is_edit_or_del:
+            if any(k in low for k in ("delete", "remove")) and ("receipt" in low or params["receipt_no"]):
+                params["delete_receipt"] = True
+            elif "concession" in low or "waive" in low or "discount" in low:
+                params["concession"] = params["amount"]
+            elif "structure" in low or "total fee" in low or ("set " in low and "fee" in low):
+                params["total_fee"] = params["amount"]
+            return {"intent": "write", "query_type": "", "action_type": "update_fee", "params": params, "reply": "", "suggested_followups": []}
+
         return {"intent": "write", "query_type": "", "action_type": "record_fee_payment", "params": params, "reply": "", "suggested_followups": []}
 
     # Update marks
@@ -6662,9 +6796,85 @@ def _ai_fallback_plan(message, user, today_ist):
             params["mark_all_status"] = "Absent" if "all absent" in low else "Present"
         return {"intent": "write", "query_type": "", "action_type": "mark_attendance", "params": params, "reply": "", "suggested_followups": []}
 
-    # Update student details
-    if any(k in low for k in ("student", "phone", "guardian", "address")) and any(k in low for k in ("update", "change", "edit")):
-        return {"intent": "write", "query_type": "", "action_type": "update_student_details", "params": params, "reply": "", "suggested_followups": []}
+    # Add Student
+    if re.search(r"\b(?:add|create|new|enroll)\s+(?:a\s+)?student\b", low):
+        phone_m = re.search(r"\b(\+?91[\s-]?)?([6-9]\d{9})\b", raw)
+        if phone_m:
+            params["phone"] = phone_m.group(2)
+        if "female" in low or "girl" in low:
+            params["gender"] = "Female"
+        elif "male" in low or "boy" in low:
+            params["gender"] = "Male"
+        roll_m = re.search(r"\broll\s*(?:no\.?|number)?\s*[:#]?\s*(\d{1,3})\b", raw, re.IGNORECASE)
+        if roll_m:
+            params["roll_no"] = roll_m.group(1)
+        dob_m = re.search(r"\b(?:dob|birth\s*date)\s*[:=]?\s*(\d{4}-\d{2}-\d{2})\b", raw, re.IGNORECASE)
+        if dob_m:
+            params["birth_date"] = dob_m.group(1)
+        name_m = re.search(
+            r"\b(?:add|create|new|enroll)\s+(?:a\s+)?student\s+(?:named?\s+)?([A-Za-z][A-Za-z\s.]{1,40}?)(?=\s+(?:to|in|class|grade|std|section|sec|phone|mobile|roll|dob|male|female|boy|girl|guardian|parent|,)|$)",
+            raw,
+            re.IGNORECASE,
+        )
+        if name_m:
+            params["student_name"] = name_m.group(1).strip(" ,.-")
+        return {"intent": "write", "query_type": "", "action_type": "add_student", "params": params, "reply": "", "suggested_followups": []}
+
+    # Delete Student
+    if re.search(r"\b(?:delete|remove)\s+(?:the\s+)?student\b", low):
+        if not adm_no:
+            q_m = re.sub(r"^.*?\b(?:delete|remove)\s+(?:the\s+)?student\b[:\-\s]*", "", raw, flags=re.IGNORECASE).strip()
+            q_m = re.sub(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|lkg|ukg)(?:\s*[- ]*\s*[a-d])?\b", "", q_m, flags=re.IGNORECASE)
+            q_m = re.sub(r"\b(?:section|sec)\.?\s*[a-d]\b", "", q_m, flags=re.IGNORECASE)
+            q_m = re.sub(r"\s+", " ", q_m).strip(" ,.-")
+            if q_m:
+                params["student_query"] = q_m
+        return {"intent": "write", "query_type": "", "action_type": "delete_student", "params": params, "reply": "", "suggested_followups": []}
+
+    # Update Student details
+    if (
+        any(k in low for k in ("update", "change", "edit", "modify", "set"))
+        and any(k in low for k in ("student", "phone", "mobile", "guardian", "parent", "address", "roll", "gender", "dob", "birth"))
+    ):
+        updates = {}
+        phone_m = re.search(r"\b(\+?91[\s-]?)?([6-9]\d{9})\b", raw)
+        if phone_m:
+            updates["phone"] = phone_m.group(2)
+        if "female" in low:
+            updates["gender"] = "Female"
+        elif "male" in low:
+            updates["gender"] = "Male"
+        to_val_m = re.search(r"\bto\s+([A-Za-z0-9@._+\-\s]{2,50})$", raw, re.IGNORECASE)
+        if "guardian" in low or "parent" in low:
+            if to_val_m:
+                updates["guardianName"] = to_val_m.group(1).strip()
+        elif "address" in low:
+            if to_val_m:
+                updates["address"] = to_val_m.group(1).strip()
+        elif "name" in low and "student" in low:
+            if to_val_m:
+                updates["studentName"] = to_val_m.group(1).strip()
+        elif "section" in low and section and to_val_m:
+            updates["section"] = section
+        elif ("class" in low or "grade" in low) and grade and to_val_m:
+            updates["grade"] = grade
+        elif "dob" in low or "birth" in low:
+            dob_m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw)
+            if dob_m:
+                updates["birthDate"] = dob_m.group(1)
+
+        if not adm_no:
+            poss_m = re.search(r"\b(?:for|of)\s+([A-Za-z][A-Za-z\s.]{1,35}?)(?:\s+(?:phone|mobile|guardian|parent|address|name|class|section|gender|dob|to)\b|$)", raw, re.IGNORECASE)
+            if not poss_m:
+                poss_m = re.search(r"\b([A-Za-z][A-Za-z\s.]{1,35}?)'s\b", raw, re.IGNORECASE)
+            if not poss_m:
+                poss_m = re.search(r"\bstudent\s+([A-Za-z][A-Za-z\s.]{1,35}?)(?:\s+(?:phone|mobile|guardian|parent|address|name|class|section|gender|dob|to)\b|$)", raw, re.IGNORECASE)
+            if poss_m:
+                cand_name = poss_m.group(1).strip(" ,.-")
+                if cand_name.lower() not in ("the", "a", "an", "student"):
+                    params["student_query"] = cand_name
+        params["student_updates"] = updates
+        return {"intent": "write", "query_type": "", "action_type": "update_student", "params": params, "reply": "", "suggested_followups": []}
 
     # Read queries
     if any(k in low for k in ("below", "less than", "shortage", "defaulter")) and any(k in low for k in ("75", "60", "attendance", "%")):
@@ -6692,8 +6902,8 @@ def _ai_fallback_plan(message, user, today_ist):
             return {"intent": "read", "query_type": "marks_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
         return {"intent": "read", "query_type": "marks_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
-    if any(k in low for k in ("notice", "notices", "circular", "announcement")):
-        return {"intent": "read", "query_type": "notices_list", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+    if any(k in low for k in ("notice", "notices", "circular", "circulars", "announcement")):
+        return {"intent": "read", "query_type": "list_notices", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     if any(k in low for k in ("seat", "seats", "vacancy", "vacancies")):
         return {"intent": "read", "query_type": "seats_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
@@ -6701,10 +6911,47 @@ def _ai_fallback_plan(message, user, today_ist):
     if "admission" in low:
         return {"intent": "read", "query_type": "admissions_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
-    if any(k in low for k in ("student", "students", "roster", "strength", "iit")):
-        return {"intent": "read", "query_type": "students_lookup", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+    # Student filtering (missing phone, gender, IIT, class/section count)
+    if (
+        any(k in low for k in ("without phone", "missing phone", "no phone", "phone missing", "blank phone"))
+        or (any(k in low for k in ("girl", "girls", "female", "boy", "boys", "male")) and any(k in low for k in ("student", "students", "class", "section", "how many", "list", "show", "in ")))
+        or (any(k in low for k in ("how many", "count")) and any(k in low for k in ("student", "students", "iit", "girl", "boy")))
+    ):
+        if any(k in low for k in ("without phone", "missing phone", "no phone", "phone missing", "blank phone")):
+            params["missing_phone"] = True
+        if any(k in low for k in ("girl", "girls", "female")):
+            params["gender"] = "Female"
+        elif any(k in low for k in ("boy", "boys", "male")):
+            params["gender"] = "Male"
+        if any(k in low for k in ("how many", "count")):
+            params["count_only"] = True
+        return {"intent": "read", "query_type": "student_filter", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
-    return {"intent": "read", "query_type": "school_overview", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+    # Student lookup (name, roll, admission no, or phone)
+    phone_q = re.search(r"\b([6-9]\d{9})\b", raw)
+    if phone_q and not any(k in low for k in ("update", "edit", "change", "add")):
+        params["student_query"] = phone_q.group(1)
+        return {"intent": "read", "query_type": "student_lookup", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    lookup_m = re.search(
+        r"\b(?:find|lookup|search|who\s+is|details?\s+(?:of|for)|info\s+(?:of|for)|profile\s+(?:of|for)|phone\s+(?:number\s+)?(?:of|for))\s+(?:student\s+)?(.+)$",
+        raw,
+        re.IGNORECASE,
+    )
+    if lookup_m:
+        q_val = lookup_m.group(1).strip(" ?.")
+        if not adm_no and q_val:
+            params["student_query"] = q_val
+        return {"intent": "read", "query_type": "student_lookup", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if adm_no or any(k in low for k in ("student", "students", "roster", "iit")):
+        return {"intent": "read", "query_type": "student_lookup", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    # Only return school_overview when explicitly requested
+    if any(k in low for k in ("overview", "summary", "dashboard", "school stats", "total strength", "school strength")):
+        return {"intent": "read", "query_type": "school_overview", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    return {"intent": "unknown", "query_type": "", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
 
 def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="", section=""):
@@ -6754,6 +7001,17 @@ def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="
             if len(r_matches) > 1:
                 return None, r_matches
 
+        q_digits = re.sub(r"\D", "", q)
+        if len(q_digits) >= 5:
+            phone_matches = [
+                s for s in scoped
+                if q_digits in re.sub(r"\D", "", str(s.get("phone") or ""))
+            ]
+            if len(phone_matches) == 1:
+                return phone_matches[0], []
+            if len(phone_matches) > 1:
+                return None, phone_matches
+
         q_low = q.lower()
         exact_names = [s for s in scoped if str(s.get("studentName") or "").strip().lower() == q_low]
         if len(exact_names) == 1:
@@ -6770,7 +7028,7 @@ def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="
     return None, []
 
 
-def _ai_format_student_disambiguation(matches, query_label):
+def _ai_format_student_disambiguation(matches, query_label, action_hint=""):
     rows = [
         [
             str(s.get("admissionNo") or ""),
@@ -6778,18 +7036,24 @@ def _ai_format_student_disambiguation(matches, query_label):
             str(s.get("studentName") or ""),
             str(s.get("grade") or ""),
             str(s.get("section") or "A"),
+            str(s.get("phone") or "—"),
         ]
         for s in matches[:15]
     ]
+    followups = [
+        f"{action_hint} {s.get('admissionNo')}".strip()
+        if action_hint
+        else f"Find student {s.get('admissionNo')}"
+        for s in matches[:4]
+    ]
     return {
-        "type": "answer",
-        "reply": f"Multiple students matched '{query_label}'. Please specify the exact Admission No. or Class & Section:",
+        "type": "clarify",
+        "reply": f"Multiple students matched '{query_label}'. Which student did you mean?",
+        "options": followups,
         "highlights": [{"label": "Matches Found", "value": str(len(matches))}],
-        "columns": ["Admission No", "Roll", "Student Name", "Class", "Section"],
+        "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Phone"],
         "rows": rows,
-        "suggested_followups": [
-            f"{matches[0].get('admissionNo')} details" if matches else "List students"
-        ],
+        "suggested_followups": followups,
     }
 
 
@@ -6825,12 +7089,18 @@ def _ai_check_teacher_rbac(user, plan, raw_message):
         if action_type in _AI_PRINCIPAL_ONLY_WRITE_ACTIONS or action_type not in _AI_TEACHER_ALLOWED_WRITE_ACTIONS:
             reason_map = {
                 "post_notice": "Only the Principal can publish notices via the AI Assistant.",
+                "edit_notice": "Only the Principal can edit notices via the AI Assistant.",
                 "delete_notice": "Only the Principal can delete notices via the AI Assistant.",
+                "delete_all_notices": "Only the Principal can clear or delete all notices.",
+                "add_student": "Only the Principal can add student records.",
+                "update_student": "Only the Principal can edit student profile records.",
+                "update_student_details": "Only the Principal can edit student profile records.",
+                "delete_student": "Only the Principal can delete student records.",
                 "update_vacancies": "Only the Principal can modify vacancy seat counts.",
                 "toggle_admissions": "Only the Principal can open or close online admissions.",
                 "record_fee_payment": "Only the Principal can record or modify fee payments.",
+                "update_fee": "Only the Principal can edit or delete fee records.",
                 "fee_structure": "Only the Principal can modify fee structures.",
-                "update_student_details": "Only the Principal can edit student profile records.",
                 "manage_teachers": "Only the Principal can manage teacher accounts.",
                 "manage_admissions": "Only the Principal can manage website admissions.",
             }
@@ -7531,19 +7801,33 @@ def _ai_handle_read_query(user, plan, raw_message):
             "suggested_followups": ["Today's attendance", "Students below 75% attendance"],
         }
 
-    # 6. Students Lookup
-    if query_type == "students_lookup":
-        q_str = str(params.get("student_query") or params.get("admission_no") or "").strip().lower()
-        matches = scoped_students
-        if q_str:
-            matches = [
-                s for s in scoped_students
-                if q_str in str(s.get("admissionNo") or "").lower()
-                or q_str in str(s.get("studentName") or "").lower()
-                or q_str in str(s.get("guardianName") or "").lower()
-                or q_str in str(s.get("phone") or "").lower()
+    # 6. Student Filter (class, section, gender, missing phone, IIT, count)
+    if query_type == "student_filter":
+        gender_filter = str(params.get("gender") or "").strip().lower()
+        missing_phone = bool(params.get("missing_phone"))
+        is_iit_filter = bool(params.get("is_iit"))
+        count_only = bool(params.get("count_only"))
+
+        filtered = list(scoped_students)
+        filter_labels = []
+        if grade_filter:
+            filter_labels.append(grade_filter)
+        if section_filter:
+            filter_labels.append(f"Sec {section_filter}")
+        if gender_filter in ("male", "female"):
+            filtered = [s for s in filtered if str(s.get("gender") or "").strip().lower() == gender_filter]
+            filter_labels.append("Female" if gender_filter == "female" else "Male")
+        if missing_phone:
+            filtered = [
+                s for s in filtered
+                if len(re.sub(r"\D", "", str(s.get("phone") or ""))) < 10
             ]
-        iit_cnt = sum(1 for s in matches if is_iit_eligible(s.get("grade"), s.get("section")))
+            filter_labels.append("Missing Phone")
+        if is_iit_filter:
+            filtered = [s for s in filtered if is_iit_eligible(s.get("grade"), s.get("section"))]
+            filter_labels.append("IIT Track")
+
+        filter_desc = ", ".join(filter_labels) if filter_labels else "All Active Students"
         rows = [
             [
                 str(s.get("admissionNo") or ""),
@@ -7551,37 +7835,188 @@ def _ai_handle_read_query(user, plan, raw_message):
                 str(s.get("studentName") or ""),
                 str(s.get("grade") or ""),
                 f"Sec {s.get('section') or 'A'}",
-                "IIT" if is_iit_eligible(s.get("grade"), s.get("section")) else "General",
-                str(s.get("phone") or "—"),
+                str(s.get("gender") or "—"),
+                str(s.get("phone") or "Missing"),
+                str(s.get("guardianName") or "—"),
             ]
-            for s in matches[:60]
+            for s in filtered[:60]
         ]
         return {
             "type": "answer",
-            "reply": f"Found {len(matches)} active student(s){' matching ' + q_str if q_str else ''}.",
+            "reply": (
+                f"Count for {filter_desc}: {len(filtered)} active student(s)."
+                if count_only
+                else f"Found {len(filtered)} active student(s) matching [{filter_desc}]."
+            ),
             "highlights": [
-                {"label": "Students Shown", "value": str(len(matches))},
-                {"label": "IIT Track", "value": str(iit_cnt)},
+                {"label": "Matched Students", "value": str(len(filtered))},
+                {"label": "Filter", "value": filter_desc},
             ],
-            "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Track", "Phone"],
-            "rows": rows,
-            "suggested_followups": ["Today's attendance", "Students below 75% attendance"],
+            "columns": [] if count_only and not filtered else ["Admission No", "Roll", "Student Name", "Class", "Section", "Gender", "Phone", "Guardian"],
+            "rows": [] if count_only and len(filtered) == 0 else rows,
+            "suggested_followups": ["Students without phone numbers", "Today's attendance"],
         }
 
-    # 7. Notices List
-    if query_type == "notices_list":
-        notices = load_notices()
+    # 7. Students Lookup (exact single-student profile with attendance, marks, fee status OR multi-match list)
+    if query_type in ("students_lookup", "student_lookup"):
+        q_str = str(params.get("student_query") or params.get("admission_no") or params.get("roll_no") or "").strip()
+        if q_str or params.get("roll_no") or params.get("admission_no"):
+            stu, multi_matches = _ai_resolve_student(
+                scoped_students,
+                query=q_str,
+                admission_no=params.get("admission_no"),
+                roll_no=params.get("roll_no"),
+                grade=grade_filter,
+                section=section_filter,
+            )
+            if multi_matches:
+                return _ai_format_student_disambiguation(multi_matches, q_str or params.get("roll_no"))
+            if stu:
+                adm = str(stu.get("admissionNo") or "").strip().upper()
+                stu_g = str(stu.get("grade") or "")
+                stu_s = str(stu.get("section") or "A").upper()
+
+                # Attendance stats
+                all_att = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+                working_statuses = []
+                holidays_cnt = 0
+                for doc in all_att:
+                    recs = doc.get("records") or {}
+                    if (doc.get("grade") == stu_g and str(doc.get("section") or "A").upper() == stu_s) or adm in recs:
+                        if _is_holiday_doc(doc):
+                            holidays_cnt += 1
+                        else:
+                            st = _normalize_attendance_status(recs.get(adm))
+                            if st:
+                                working_statuses.append(st)
+                att_stats = _compute_attendance_counts(working_statuses, holidays_cnt)
+                att_txt = (
+                    f"{att_stats['percentage']}% ({att_stats['present']}/{att_stats['workingDays']})"
+                    if att_stats["workingDays"] > 0
+                    else "No records"
+                )
+
+                # Marks summary
+                all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+                adm_tok = _normalize_admission_no_token(adm)
+                marks_obt = 0.0
+                marks_max = 0.0
+                subj_cnt = 0
+                for edoc in all_exams:
+                    if edoc.get("grade") != stu_g or str(edoc.get("section") or "A").upper() != stu_s:
+                        continue
+                    scheme = _get_subject_scheme(str(edoc.get("examName") or ""), stu_g, stu_s, str(edoc.get("subject") or ""))
+                    if not scheme["eligible"]:
+                        continue
+                    mmap = edoc.get("marks") or {}
+                    entry = mmap.get(adm) or next((v for k, v in mmap.items() if _normalize_admission_no_token(k) == adm_tok), None)
+                    if not isinstance(entry, dict):
+                        continue
+                    _, _, tot_s, ab = _extract_subject_scores(entry, scheme)
+                    if not ab and tot_s is not None:
+                        marks_obt += tot_s
+                        marks_max += scheme["totalMax"]
+                        subj_cnt += 1
+                marks_txt = (
+                    f"{round((marks_obt / marks_max) * 100, 1)}% ({round(marks_obt, 1)}/{round(marks_max, 1)}, {subj_cnt} entries)"
+                    if marks_max > 0
+                    else "No marks entered"
+                )
+
+                # Fee ledger
+                fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+                fee_doc = next((d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_tok), None)
+                fee_view = _build_student_fee_view(stu, fee_doc)
+                fee_txt = f"Paid {_ai_format_inr(fee_view['paidAmount'])} / {_ai_format_inr(fee_view['netFee'])} (Due {_ai_format_inr(fee_view['balanceDue'])})"
+
+                return {
+                    "type": "answer",
+                    "reply": (
+                        f"{stu.get('studentName')} ({adm}) is in {stu_g} - Section {stu_s} "
+                        f"(Roll {stu.get('rollNo') or '—'}, Phone: {stu.get('phone') or 'Missing'}). "
+                        f"Attendance: {att_txt}. Marks: {marks_txt}. Fees: {fee_txt}."
+                    ),
+                    "highlights": [
+                        {"label": "Class & Section", "value": f"{stu_g} - Sec {stu_s} (Roll {stu.get('rollNo') or '—'})"},
+                        {"label": "Phone", "value": str(stu.get("phone") or "Missing")},
+                        {"label": "Attendance", "value": att_txt},
+                        {"label": "Fee Balance", "value": _ai_format_inr(fee_view["balanceDue"])},
+                    ],
+                    "columns": ["Field", "Details"],
+                    "rows": [
+                        ["Admission No", adm],
+                        ["Student Name", str(stu.get("studentName") or "")],
+                        ["Class & Section", f"{stu_g} - Section {stu_s}"],
+                        ["Roll No / Gender", f"{stu.get('rollNo') or '—'} / {stu.get('gender') or '—'}"],
+                        ["Guardian", str(stu.get("guardianName") or "—")],
+                        ["Phone", str(stu.get("phone") or "Missing")],
+                        ["Attendance", att_txt],
+                        ["Marks Summary", marks_txt],
+                        ["Fee Status", fee_txt],
+                    ],
+                    "suggested_followups": (
+                        [f"Marks for {adm}", f"Fees for {adm}", f"Update phone for {adm} to 9876543210"]
+                        if role == "principal"
+                        else [f"Marks for {adm}", f"Attendance for {adm}"]
+                    ),
+                }
+
+            return {
+                "type": "clarify",
+                "reply": f"No active student matched '{q_str}' in your accessible roster. Check the spelling or provide an Admission No. / Phone.",
+                "options": [],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["List all students", "Students without phone numbers"],
+            }
+
+        iit_cnt = sum(1 for s in scoped_students if is_iit_eligible(s.get("grade"), s.get("section")))
         rows = [
-            [str(n.get("date") or ""), str(n.get("category") or "CIRCULAR"), str(n.get("title") or ""), str(n.get("content") or n.get("description") or "")]
-            for n in notices
+            [
+                str(s.get("admissionNo") or ""),
+                str(s.get("rollNo") or "—"),
+                str(s.get("studentName") or ""),
+                str(s.get("grade") or ""),
+                f"Sec {s.get('section') or 'A'}",
+                str(s.get("gender") or "—"),
+                str(s.get("phone") or "—"),
+            ]
+            for s in scoped_students[:60]
         ]
         return {
             "type": "answer",
-            "reply": f"There are currently {len(notices)} live notice(s) on the School Notice Board.",
-            "highlights": [{"label": "Active Circulars", "value": str(len(notices))}],
-            "columns": ["Date", "Category", "Title", "Message"],
+            "reply": f"Found {len(scoped_students)} active student(s).",
+            "highlights": [
+                {"label": "Students Shown", "value": str(len(scoped_students))},
+                {"label": "IIT Track", "value": str(iit_cnt)},
+            ],
+            "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Gender", "Phone"],
             "rows": rows,
-            "suggested_followups": ["Post a holiday notice", "Seat availability"] if role == "principal" else ["Today's attendance"],
+            "suggested_followups": ["Students without phone numbers", "Today's attendance"],
+        }
+
+    # 8. Notices List
+    if query_type in ("notices_list", "list_notices"):
+        notices = load_notices()
+        rows = [
+            [str(idx), str(n.get("date") or ""), str(n.get("category") or "CIRCULAR"), str(n.get("title") or ""), str(n.get("content") or n.get("description") or "")]
+            for idx, n in enumerate(notices, start=1)
+        ]
+        return {
+            "type": "answer",
+            "reply": (
+                f"There are currently {len(notices)} live notice(s) on the School Notice Board."
+                if notices
+                else "There are currently 0 active notices on the School Notice Board."
+            ),
+            "highlights": [{"label": "Active Circulars", "value": str(len(notices))}],
+            "columns": ["#", "Date", "Category", "Title", "Message"],
+            "rows": rows,
+            "suggested_followups": (
+                ["Post a holiday notice", "Delete all notices"] if notices and role == "principal"
+                else (["Post a holiday notice", "Seat availability"] if role == "principal" else ["Today's attendance"])
+            ),
         }
 
     # 8. Seats & Admissions Status
@@ -8072,8 +8507,9 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
         if not title or len(title) < 3:
             return _no_store_json({
-                "type": "answer",
-                "reply": "Sure! Please tell me the notice title, date, and message. For example: 'Post a holiday notice for 2026-12-25: Christmas Holiday - School will remain closed tomorrow.'",
+                "type": "clarify",
+                "reply": "What should the notice title and message be? For example: 'Post a holiday notice for 2026-12-25: Christmas Holiday - School will remain closed tomorrow.'",
+                "options": ["Post a holiday notice tomorrow: Heavy Rain Holiday"],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
@@ -8095,45 +8531,217 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             "payload": {"category": category, "title": title, "description": desc, "date": date_val},
         })
 
-    # 4. delete_notice (Principal Only)
-    if action_type == "delete_notice":
+    # 3b. edit_notice (Principal Only)
+    if action_type == "edit_notice":
         notices = load_notices()
+        if not notices:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "There are no active notices to edit.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Post a holiday notice"],
+            })
+
         nid = str(params.get("notice_id") or "").strip()
+        n_idx = params.get("notice_index")
         ntitle = str(params.get("notice_title") or "").strip().lower()
         matches = []
         if nid:
             matches = [n for n in notices if str(n.get("id") or "") == nid]
+        elif n_idx is not None:
+            try:
+                idx_int = int(n_idx)
+                if 1 <= idx_int <= len(notices):
+                    matches = [notices[idx_int - 1]]
+            except (TypeError, ValueError):
+                pass
         elif ntitle:
             exact = [n for n in notices if str(n.get("title") or "").strip().lower() == ntitle]
             matches = exact if exact else [n for n in notices if ntitle in str(n.get("title") or "").lower()]
 
         if len(matches) != 1:
-            rows = [[str(n.get("id") or ""), str(n.get("date") or ""), str(n.get("category") or ""), str(n.get("title") or "")] for n in notices]
+            rows = [[str(i), str(n.get("date") or ""), str(n.get("category") or ""), str(n.get("title") or "")] for i, n in enumerate(notices, start=1)]
             return _no_store_json({
-                "type": "answer",
+                "type": "clarify",
                 "reply": (
-                    "Please specify which notice to delete (by exact title or ID) from the active list below:"
-                    if notices
-                    else "There are no active notices to delete."
+                    f"Multiple notices matched '{ntitle}'. Which notice number would you like to edit?"
+                    if len(matches) > 1
+                    else "Which notice would you like to edit? Pick a number or title below and tell me the new text:"
                 ),
+                "options": [f"Edit notice {i}: Updated text" for i in range(1, min(len(notices), 3) + 1)],
                 "highlights": [{"label": "Active Notices", "value": str(len(notices))}],
-                "columns": ["ID", "Date", "Category", "Title"],
+                "columns": ["#", "Date", "Category", "Title"],
                 "rows": rows,
-                "suggested_followups": [f"Delete notice {notices[0].get('title')}" if notices else "Live notices"],
+                "suggested_followups": [f"Edit notice 1: {notices[0].get('title')} - Updated details"],
             })
 
         target = matches[0]
+        new_title = str(params.get("new_title") or "").strip()
+        new_desc = str(params.get("notice_description") or "").strip()
+        new_cat = str(params.get("notice_category") or "").strip().upper()
+        new_date = _normalize_attendance_date(params.get("notice_date")) if params.get("notice_date") else ""
+
+        updates = {}
+        changes = []
+        if new_title and new_title != str(target.get("title") or ""):
+            updates["title"] = new_title
+            changes.append({"field": "Title", "before": str(target.get("title") or ""), "after": new_title})
+        if new_desc and new_desc != str(target.get("description") or target.get("content") or ""):
+            updates["description"] = new_desc
+            updates["content"] = new_desc
+            changes.append({"field": "Message", "before": str(target.get("description") or target.get("content") or ""), "after": new_desc})
+        if new_cat in ("CIRCULAR", "HOLIDAY", "EVENT", "URGENT", "EXAM") and new_cat != str(target.get("category") or "").upper():
+            # Only apply category if explicitly changed in user text or differing from default when text mentions category
+            if any(k in raw_message.lower() for k in ("holiday", "exam", "urgent", "event", "circular")):
+                updates["category"] = new_cat
+                changes.append({"field": "Category", "before": str(target.get("category") or ""), "after": new_cat})
+        if new_date and new_date != str(target.get("date") or "") and any(k in raw_message.lower() for k in ("date", "202", "tomorrow", "yesterday", "repu", "ninna")):
+            updates["date"] = new_date
+            changes.append({"field": "Date", "before": str(target.get("date") or ""), "after": new_date})
+
+        if not updates:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": f"What would you like to change in notice '{target.get('title')}'? Provide the new title, message, date, or category.",
+                "options": [f"Edit notice '{target.get('title')}': Updated message here"],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [f"Edit notice '{target.get('title')}': Updated details"],
+            })
+
         return _no_store_json({
             "type": "action_preview",
-            "reply": "Confirm removing this notice from the Website & ERP Notice Board:",
+            "reply": f"Ready to update notice '{target.get('title')}':",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "edit_notice",
+            "summary": f"Edit notice '{target.get('title')}'",
+            "changes": changes,
+            "payload": {"noticeId": target.get("id"), "title": target.get("title"), "updates": updates},
+        })
+
+    # 4. delete_notice (Principal Only — supports single or multiple matching notices)
+    if action_type == "delete_notice":
+        notices = load_notices()
+        if not notices:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "There are no active notices to delete.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Post a holiday notice"],
+            })
+
+        nid = str(params.get("notice_id") or "").strip()
+        n_indices = params.get("notice_indices") if isinstance(params.get("notice_indices"), list) else []
+        n_idx = params.get("notice_index")
+        if not n_indices and n_idx is not None:
+            n_indices = [n_idx]
+        ntitle = str(params.get("notice_title") or "").strip().lower()
+
+        matches = []
+        if nid:
+            matches = [n for n in notices if str(n.get("id") or "") == nid]
+        elif n_indices:
+            seen_ids = set()
+            for raw_i in n_indices:
+                try:
+                    idx_int = int(raw_i)
+                    if 1 <= idx_int <= len(notices):
+                        cand = notices[idx_int - 1]
+                        if cand.get("id") not in seen_ids:
+                            seen_ids.add(cand.get("id"))
+                            matches.append(cand)
+                except (TypeError, ValueError):
+                    continue
+        elif ntitle:
+            exact = [n for n in notices if str(n.get("title") or "").strip().lower() == ntitle]
+            matches = exact if exact else [n for n in notices if ntitle in str(n.get("title") or "").lower()]
+
+        if not matches:
+            rows = [[str(i), str(n.get("date") or ""), str(n.get("category") or ""), str(n.get("title") or "")] for i, n in enumerate(notices, start=1)]
+            return _no_store_json({
+                "type": "clarify",
+                "reply": "Which notice(s) would you like to delete? Pick by number or title below, or say 'Delete all notices':",
+                "options": [f"Delete notice {i}" for i in range(1, min(len(notices), 3) + 1)] + ["Delete all notices"],
+                "highlights": [{"label": "Active Notices", "value": str(len(notices))}],
+                "columns": ["#", "Date", "Category", "Title"],
+                "rows": rows,
+                "suggested_followups": [f"Delete notice 1", "Delete all notices"],
+            })
+
+        affected_items = [f"[{n.get('date')}] {n.get('title')}" for n in matches]
+        changes = [
+            {
+                "field": f"Notice #{idx}" if len(matches) > 1 else "Notice Title",
+                "before": f"{n.get('title')} ({n.get('date')})",
+                "after": "Permanently Deleted",
+            }
+            for idx, n in enumerate(matches[:15], start=1)
+        ]
+        if len(matches) > 15:
+            changes.append({"field": "Additional Notices", "before": f"+{len(matches) - 15} more", "after": "Permanently Deleted"})
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Confirm permanently deleting {len(matches)} notice(s) from the Website & ERP Notice Board:",
             "action_id": f"act_{uuid.uuid4().hex[:10]}",
             "action_type": "delete_notice",
-            "summary": f"Delete notice '{target.get('title')}' ({target.get('date')})",
-            "changes": [
-                {"field": "Notice Title", "before": str(target.get("title") or ""), "after": "Removed"},
-                {"field": "Category / Date", "before": f"{target.get('category')} ({target.get('date')})", "after": "Deleted"},
-            ],
-            "payload": {"noticeId": target.get("id"), "title": target.get("title")},
+            "isDestructive": True,
+            "affectedItems": affected_items,
+            "summary": (
+                f"Delete notice '{matches[0].get('title')}' ({matches[0].get('date')})"
+                if len(matches) == 1
+                else f"Delete {len(matches)} matching notices"
+            ),
+            "changes": changes,
+            "payload": {
+                "noticeId": matches[0].get("id"),
+                "noticeIds": [n.get("id") for n in matches],
+                "titles": [n.get("title") for n in matches],
+                "title": matches[0].get("title"),
+            },
+        })
+
+    # 4b. delete_all_notices (Principal Only)
+    if action_type == "delete_all_notices":
+        notices = load_notices()
+        if not notices:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "There are currently 0 active notices on the School Notice Board — nothing to delete.",
+                "highlights": [{"label": "Active Notices", "value": "0"}],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Post a holiday notice"],
+            })
+
+        affected_items = [f"{idx}. [{n.get('date')}] {n.get('title')}" for idx, n in enumerate(notices, start=1)]
+        changes = [
+            {"field": "Total Notices Affected", "before": f"{len(notices)} active notice(s)", "after": "0 notices (All Deleted)"},
+        ]
+        for idx, n in enumerate(notices[:12], start=1):
+            changes.append({
+                "field": f"Notice #{idx}",
+                "before": f"{n.get('title')} ({n.get('date')})",
+                "after": "Removed",
+            })
+        if len(notices) > 12:
+            changes.append({"field": "Remaining", "before": f"+{len(notices) - 12} more notice(s)", "after": "Removed"})
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Warning: This will permanently delete ALL {len(notices)} active notice(s) from the Website & ERP Notice Board.",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "delete_all_notices",
+            "isDestructive": True,
+            "affectedItems": affected_items,
+            "summary": f"Delete ALL {len(notices)} active notices",
+            "changes": changes,
+            "payload": {"noticeIds": [n.get("id") for n in notices], "count": len(notices)},
         })
 
     # 5. update_vacancies (Principal Only)
@@ -8306,8 +8914,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             },
         })
 
-    # 8. update_student_details (Principal Only)
-    if action_type == "update_student_details":
+    # 7b. update_fee (Principal Only: edit/delete receipt or update fee structure/concession)
+    if action_type in ("update_fee", "fee_structure"):
         all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
         stu, matches = _ai_resolve_student(
             all_students,
@@ -8318,18 +8926,304 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
         )
         if matches:
-            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no")))
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Update fee for"))
         if not stu:
             return _no_store_json({
-                "type": "answer",
-                "reply": "Please specify the student (name or Admission No.) and the fields to update.",
+                "type": "clarify",
+                "reply": "Which student's fee or receipt would you like to update? Please provide the student name or Admission No.",
+                "options": [],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
-                "suggested_followups": ["List students"],
+                "suggested_followups": ["Class-wise pending fees"],
             })
 
-        raw_updates = params.get("student_updates") if isinstance(params.get("student_updates"), dict) else {}
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+        adm_no = str(stu.get("admissionNo") or "").strip().upper()
+        adm_tok = _normalize_admission_no_token(adm_no)
+        existing_fee = next((d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_tok), None)
+        ledger = _build_student_fee_view(stu, existing_fee)
+        payments = list(ledger.get("payments") or [])
+
+        receipt_no = str(params.get("receipt_no") or "").strip().upper()
+        delete_receipt = bool(params.get("delete_receipt"))
+
+        if delete_receipt or receipt_no:
+            if not payments:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": f"{ledger['studentName']} ({adm_no}) has no recorded fee receipts to edit or delete.",
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": [f"Record fee payment for {adm_no}"],
+                })
+            target_rcp = next((p for p in payments if str(p.get("receiptNo") or "").strip().upper() == receipt_no), None) if receipt_no else (payments[0] if len(payments) == 1 else None)
+            if not target_rcp:
+                rows = [[p.get("receiptNo", ""), p.get("date", ""), p.get("feeHead", ""), p.get("paymentMode", ""), _ai_format_inr(p.get("amount", 0))] for p in payments]
+                return _no_store_json({
+                    "type": "clarify",
+                    "reply": f"Please specify which receipt number for {ledger['studentName']} ({adm_no}) you want to {'delete' if delete_receipt else 'edit'}:",
+                    "options": [f"{'Delete' if delete_receipt else 'Edit'} receipt {p.get('receiptNo')} for {adm_no}" for p in payments[:3]],
+                    "highlights": [{"label": "Receipts", "value": str(len(payments))}],
+                    "columns": ["Receipt No", "Date", "Fee Head", "Mode", "Amount"],
+                    "rows": rows,
+                    "suggested_followups": [f"{'Delete' if delete_receipt else 'Edit'} receipt {payments[0].get('receiptNo')} for {adm_no}"],
+                })
+
+            rcp_id = str(target_rcp.get("receiptNo") or "").strip().upper()
+            if delete_receipt:
+                new_paid = round(max(0.0, ledger["paidAmount"] - float(target_rcp.get("amount") or 0)), 2)
+                new_due = round(max(0.0, ledger["netFee"] - new_paid), 2)
+                return _no_store_json({
+                    "type": "action_preview",
+                    "reply": f"Warning: Confirm deleting receipt {rcp_id} for {ledger['studentName']} ({adm_no}):",
+                    "action_id": f"act_{uuid.uuid4().hex[:10]}",
+                    "action_type": "update_fee",
+                    "isDestructive": True,
+                    "affectedItems": [f"Receipt {rcp_id}: {_ai_format_inr(target_rcp.get('amount', 0))} ({target_rcp.get('date')})"],
+                    "summary": f"Delete fee receipt {rcp_id} ({_ai_format_inr(target_rcp.get('amount', 0))}) for {ledger['studentName']}",
+                    "changes": [
+                        {"field": "Receipt", "before": f"{rcp_id} • {_ai_format_inr(target_rcp.get('amount', 0))}", "after": "Permanently Deleted"},
+                        {"field": "Total Paid", "before": _ai_format_inr(ledger["paidAmount"]), "after": _ai_format_inr(new_paid)},
+                        {"field": "Balance Due", "before": _ai_format_inr(ledger["balanceDue"]), "after": _ai_format_inr(new_due)},
+                    ],
+                    "payload": {"mode": "delete_receipt", "admissionNo": adm_no, "receiptNo": rcp_id, "deleteReceipt": True},
+                })
+
+            # Edit receipt
+            new_amt = params.get("amount")
+            if new_amt is None or float(new_amt or 0) <= 0:
+                return _no_store_json({
+                    "type": "clarify",
+                    "reply": f"What should the new amount be for receipt {rcp_id} (currently {_ai_format_inr(target_rcp.get('amount', 0))})?",
+                    "options": [],
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": [f"Edit receipt {rcp_id} for {adm_no} to 5000"],
+                })
+            new_amt = round(float(new_amt), 2)
+            diff = new_amt - float(target_rcp.get("amount") or 0)
+            new_paid = round(max(0.0, ledger["paidAmount"] + diff), 2)
+            new_due = round(max(0.0, ledger["netFee"] - new_paid), 2)
+            return _no_store_json({
+                "type": "action_preview",
+                "reply": f"Ready to update receipt {rcp_id} for {ledger['studentName']} ({adm_no}):",
+                "action_id": f"act_{uuid.uuid4().hex[:10]}",
+                "action_type": "update_fee",
+                "summary": f"Update receipt {rcp_id} from {_ai_format_inr(target_rcp.get('amount', 0))} to {_ai_format_inr(new_amt)}",
+                "changes": [
+                    {"field": f"Receipt {rcp_id} Amount", "before": _ai_format_inr(target_rcp.get("amount", 0)), "after": _ai_format_inr(new_amt)},
+                    {"field": "Total Paid", "before": _ai_format_inr(ledger["paidAmount"]), "after": _ai_format_inr(new_paid)},
+                    {"field": "Balance Due", "before": _ai_format_inr(ledger["balanceDue"]), "after": _ai_format_inr(new_due)},
+                ],
+                "payload": {
+                    "mode": "edit_receipt",
+                    "admissionNo": adm_no,
+                    "receiptNo": rcp_id,
+                    "amount": new_amt,
+                    "feeHead": str(params.get("fee_head") or target_rcp.get("feeHead") or "Tuition Fee"),
+                    "paymentMode": str(params.get("payment_mode") or target_rcp.get("paymentMode") or "Cash"),
+                    "date": _normalize_attendance_date(params.get("date")) or target_rcp.get("date") or today_ist,
+                    "remarks": str(params.get("remarks") or target_rcp.get("remarks") or ""),
+                },
+            })
+
+        # Update fee structure / total fee / concession
+        new_total = params.get("total_fee") if params.get("total_fee") is not None else (params.get("amount") if action_type == "fee_structure" or "total" in raw_message.lower() or "fee" in raw_message.lower() else None)
+        new_conc = params.get("concession")
+        if new_conc is not None and "concession" in raw_message.lower():
+            new_total = None
+
+        if new_total is None and new_conc is None:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": (
+                    f"What fee change do you want for {ledger['studentName']} ({adm_no})? "
+                    f"Current Total Fee: {_ai_format_inr(ledger['totalFee'])}, Concession: {_ai_format_inr(ledger['concession'])}, Balance Due: {_ai_format_inr(ledger['balanceDue'])}."
+                ),
+                "options": [
+                    f"Set total fee for {adm_no} to 25000",
+                    f"Record 5000 fee payment for {adm_no}",
+                ],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [f"Set total fee for {adm_no} to 25000"],
+            })
+
+        final_total = round(max(0.0, float(new_total if new_total is not None else ledger["totalFee"])), 2)
+        final_conc = round(max(0.0, float(new_conc if new_conc is not None else ledger["concession"])), 2)
+        final_iit = round(max(0.0, float(ledger.get("iitFee") or 0)), 2)
+        new_net = round(max(0.0, final_total + final_iit - final_conc), 2)
+        new_due = round(max(0.0, new_net - ledger["paidAmount"]), 2)
+        changes = []
+        if final_total != ledger["totalFee"]:
+            changes.append({"field": "Total Fee", "before": _ai_format_inr(ledger["totalFee"]), "after": _ai_format_inr(final_total)})
+        if final_conc != ledger["concession"]:
+            changes.append({"field": "Concession", "before": _ai_format_inr(ledger["concession"]), "after": _ai_format_inr(final_conc)})
+        changes.append({"field": "Balance Due", "before": _ai_format_inr(ledger["balanceDue"]), "after": _ai_format_inr(new_due)})
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to update fee structure for {ledger['studentName']} ({adm_no}):",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "update_fee",
+            "summary": f"Update fee structure for {ledger['studentName']} ({adm_no})",
+            "changes": changes,
+            "payload": {
+                "mode": "update_structure",
+                "admissionNo": adm_no,
+                "totalFee": final_total,
+                "iitFee": final_iit,
+                "concession": final_conc,
+            },
+        })
+
+    # 8. add_student (Principal Only)
+    if action_type == "add_student":
+        stu_name = str(params.get("student_name") or params.get("student_query") or "").strip()
+        grade = _normalize_erp_grade(params.get("grade")) if params.get("grade") else ""
+        section = _normalize_erp_section(params.get("section") or "A")
+        if not stu_name or not grade:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": "To add a student, please share at least the student's Full Name and Class (plus optional Section, Roll No, Phone, and Gender). Example: 'Add student Ravi Kumar to Class 7 A, male, phone 9876543210'.",
+                "options": [],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Add student Ravi Kumar to Class 7 A, male, phone 9876543210"],
+            })
+
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        adm_no = str(params.get("admission_no") or "").strip().upper() or _next_admission_no(all_students)
+        if any(str(s.get("admissionNo") or "").strip().upper() == adm_no for s in all_students):
+            return _no_store_json({
+                "type": "clarify",
+                "reply": f"Admission No. {adm_no} already exists. Please provide a different Admission No. or omit it to auto-generate.",
+                "options": [],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [],
+            })
+
+        roll_no = str(params.get("roll_no") or "").strip() or _next_roll_no(all_students, grade, section)
+        gender = "Female" if str(params.get("gender") or "").strip().lower() == "female" else "Male"
+        phone = str(params.get("phone") or "").strip()
+        guardian = str(params.get("guardian_name") or "").strip()
+        birth_date = _normalize_dob(params.get("birth_date")) if params.get("birth_date") else "2015-01-01"
+        if not birth_date:
+            birth_date = "2015-01-01"
+        address = str(params.get("address") or "").strip()
+
+        changes = [
+            {"field": "Admission No", "before": "(New)", "after": adm_no},
+            {"field": "Student Name", "before": "—", "after": stu_name},
+            {"field": "Class & Section", "before": "—", "after": f"{grade} - Section {section} (Roll {roll_no})"},
+            {"field": "Gender / Phone", "before": "—", "after": f"{gender} / {phone or 'Not provided'}"},
+            {"field": "Date of Birth", "before": "—", "after": birth_date},
+        ]
+        if guardian:
+            changes.append({"field": "Guardian", "before": "—", "after": guardian})
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to add new student {stu_name} to {grade} - Section {section}:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "add_student",
+            "summary": f"Add student {stu_name} ({adm_no}, {grade} - Sec {section})",
+            "changes": changes,
+            "payload": {
+                "admissionNo": adm_no,
+                "rollNo": roll_no,
+                "studentName": stu_name,
+                "grade": grade,
+                "section": section,
+                "gender": gender,
+                "phone": phone,
+                "guardianName": guardian,
+                "birthDate": birth_date,
+                "address": address,
+            },
+        })
+
+    # 9. delete_student (Principal Only)
+    if action_type == "delete_student":
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        stu, matches = _ai_resolve_student(
+            all_students,
+            query=params.get("student_query"),
+            admission_no=params.get("admission_no"),
+            roll_no=params.get("roll_no"),
+            grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
+            section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
+        )
+        if matches:
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Delete student"))
+        if not stu:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": "Which student would you like to delete? Please provide their Admission No. or full name.",
+                "options": [],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["List all students"],
+            })
+
+        adm_no = str(stu.get("admissionNo") or "").strip().upper()
+        snapshot_items = [
+            f"{stu.get('studentName')} ({adm_no}) — {stu.get('grade')} Sec {stu.get('section') or 'A'}, Phone: {stu.get('phone') or '—'}"
+        ]
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Warning: Confirm permanently deleting student {stu.get('studentName')} ({adm_no}):",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "delete_student",
+            "isDestructive": True,
+            "affectedItems": snapshot_items,
+            "summary": f"Permanently delete student {stu.get('studentName')} ({adm_no})",
+            "changes": [
+                {"field": "Student", "before": f"{stu.get('studentName')} ({adm_no})", "after": "Permanently Deleted"},
+                {"field": "Class & Roll", "before": f"{stu.get('grade')} - Sec {stu.get('section') or 'A'} (Roll {stu.get('rollNo') or '—'})", "after": "Removed"},
+                {"field": "Guardian / Phone", "before": f"{stu.get('guardianName') or '—'} / {stu.get('phone') or '—'}", "after": "Removed"},
+            ],
+            "payload": {"admissionNo": adm_no, "studentName": stu.get("studentName")},
+        })
+
+    # 10. update_student / update_student_details (Principal Only)
+    if action_type in ("update_student", "update_student_details"):
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        stu, matches = _ai_resolve_student(
+            all_students,
+            query=params.get("student_query"),
+            admission_no=params.get("admission_no"),
+            roll_no=params.get("roll_no"),
+            grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
+            section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
+        )
+        if matches:
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no"), action_hint="Update student"))
+        if not stu:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": "Which student would you like to update? Please provide the student name, roll number, or Admission No.",
+                "options": [],
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["List all students"],
+            })
+
+        raw_updates = dict(params.get("student_updates") if isinstance(params.get("student_updates"), dict) else {})
+        # Also pick up top-level params if Gemini populated them instead of student_updates
+        for p_key, f_key in (("phone", "phone"), ("guardian_name", "guardianName"), ("birth_date", "birthDate"), ("address", "address"), ("gender", "gender")):
+            if f_key not in raw_updates and params.get(p_key):
+                raw_updates[f_key] = params.get(p_key)
+
         allowed_fields = ("studentName", "grade", "section", "rollNo", "gender", "guardianName", "phone", "email", "address", "birthDate", "status")
         clean_updates = {}
         changes = []
@@ -8343,13 +9237,13 @@ def _ai_prepare_write_preview(user, plan, raw_message):
             if field == "grade":
                 val_str = _normalize_erp_grade(val_str)
                 if not val_str:
-                    return _no_store_json({"type": "answer", "reply": f"Invalid grade: {val}", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                    return _no_store_json({"type": "clarify", "reply": f"Invalid grade '{val}'. Please use LKG, UKG, or Class 1–Class 10.", "options": [], "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
             elif field == "section":
                 val_str = _normalize_erp_section(val_str)
             elif field == "birthDate":
                 val_str = _normalize_dob(val_str)
                 if not val_str:
-                    return _no_store_json({"type": "answer", "reply": "Invalid birthDate format. Expected YYYY-MM-DD.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                    return _no_store_json({"type": "clarify", "reply": "Invalid Date of Birth format. Please use YYYY-MM-DD.", "options": [], "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
             elif field == "gender":
                 val_str = "Female" if val_str.lower() == "female" else "Male"
             elif field == "status":
@@ -8361,32 +9255,38 @@ def _ai_prepare_write_preview(user, plan, raw_message):
                 changes.append({"field": field, "before": old_val, "after": val_str})
 
         if not clean_updates:
+            adm_no = str(stu.get("admissionNo") or "").strip()
             return _no_store_json({
-                "type": "answer",
-                "reply": f"No changed fields detected for {stu.get('studentName')} ({stu.get('admissionNo')}). Please specify what to update (e.g., phone, guardianName, class, section, or status).",
+                "type": "clarify",
+                "reply": (
+                    f"What new value would you like to set for {stu.get('studentName')} ({adm_no})? "
+                    f"Current phone: {stu.get('phone') or 'Missing'}, Class: {stu.get('grade')} - Sec {stu.get('section') or 'A'}."
+                ),
+                "options": [f"Update phone for {adm_no} to 9876543210"],
                 "highlights": [],
                 "columns": [],
                 "rows": [],
-                "suggested_followups": [],
+                "suggested_followups": [f"Update phone for {adm_no} to 9876543210"],
             })
 
         return _no_store_json({
             "type": "action_preview",
             "reply": f"Ready to update student profile for {stu.get('studentName')} ({stu.get('admissionNo')}):",
             "action_id": f"act_{uuid.uuid4().hex[:10]}",
-            "action_type": "update_student_details",
+            "action_type": "update_student",
             "summary": f"Update {len(clean_updates)} field(s) for {stu.get('studentName')} ({stu.get('admissionNo')})",
             "changes": changes,
             "payload": {"admissionNo": stu.get("admissionNo"), "updates": clean_updates},
         })
 
     return _no_store_json({
-        "type": "answer",
-        "reply": "That action is not supported through the AI Assistant. Please use the dedicated ERP screen for this change.",
+        "type": "clarify",
+        "reply": f"The command '{action_type}' is not supported via AI Assistant. Please try rephrasing or use the ERP screen directly.",
+        "options": [],
         "highlights": [],
         "columns": [],
         "rows": [],
-        "suggested_followups": [],
+        "suggested_followups": ["List all notices", "Today's attendance"],
     })
 
 
@@ -8416,6 +9316,7 @@ def erp_ai_assistant_route():
     api_key = _resolve_gemini_api_key(settings)
 
     plan = None
+    gemini_error_reason = ""
     if api_key:
         try:
             sys_prompt = _ai_build_system_instruction(user, today_ist)
@@ -8423,8 +9324,12 @@ def erp_ai_assistant_route():
             parsed = _ai_extract_json_object(raw_ai_text)
             if isinstance(parsed, dict) and parsed.get("intent"):
                 plan = parsed
+            else:
+                gemini_error_reason = "AI planner returned non-JSON output"
+                print(f"ERP AI Gemini malformed output fallback triggered.")
         except Exception as e:
-            print(f"ERP AI Gemini fallback triggered: {_sanitize_error_reason(e, api_key)}")
+            gemini_error_reason = _sanitize_error_reason(e, api_key)
+            print(f"ERP AI Gemini fallback triggered: {gemini_error_reason}")
 
     if plan is None:
         plan = _ai_fallback_plan(message, user, today_ist)
@@ -8434,7 +9339,7 @@ def erp_ai_assistant_route():
     if rbac_err:
         return _no_store_json({"error": rbac_err[0], "reply": rbac_err[0], "type": "forbidden"}, rbac_err[1])
 
-    intent = str(plan.get("intent") or "read").strip().lower()
+    intent = str(plan.get("intent") or "unknown").strip().lower()
     if intent == "chat":
         return _no_store_json({
             "type": "answer",
@@ -8446,11 +9351,60 @@ def erp_ai_assistant_route():
                 plan.get("suggested_followups")
                 if isinstance(plan.get("suggested_followups"), list) and plan.get("suggested_followups")
                 else (
-                    ["Today's attendance", "Class-wise pending fees", "Post a holiday notice", "Close admissions"]
+                    ["Today's attendance", "List all notices", "Class-wise pending fees", "Close admissions"]
                     if role == "principal"
                     else ["Mark my section present today", "Students below 75% in my class"]
                 )
             ),
+        })
+
+    if intent == "clarify":
+        reply_txt = str(plan.get("reply") or "Could you clarify what you would like to view or update?").strip()
+        followups = plan.get("suggested_followups") if isinstance(plan.get("suggested_followups"), list) else []
+        return _no_store_json({
+            "type": "clarify",
+            "reply": reply_txt,
+            "options": followups,
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": followups,
+        })
+
+    if intent == "unknown":
+        examples = (
+            [
+                "List all notices",
+                "Delete all notices",
+                "Today's attendance",
+                "Students without phone numbers",
+                "Class-wise pending fees",
+            ]
+            if role == "principal"
+            else [
+                "Today's attendance",
+                "Students below 75% in my class",
+                "Mark my section present today",
+            ]
+        )
+        prefix = (
+            f"I couldn't parse that request cleanly ({gemini_error_reason}). "
+            if gemini_error_reason
+            else "I didn't recognize that exact command. "
+        )
+        return _no_store_json({
+            "type": "clarify",
+            "reply": (
+                f"{prefix}Please rephrase with the specific action or data you need — for example: "
+                + ("'List all notices', 'Delete all notices', 'Find student Ravi', 'Update phone for VBHS-2601 to 9876543210', or 'Today's attendance'."
+                   if role == "principal"
+                   else "'Today's attendance', 'Students below 75% in my class', 'Mark Aarav absent today', or 'Update FA-1 Maths marks for Aarav to 22'.")
+            ),
+            "options": examples,
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": examples,
         })
 
     if intent == "write":
@@ -8760,23 +9714,81 @@ def erp_ai_assistant_confirm_route():
             "refresh_targets": ["notices"],
         })
 
-    # 4. Execute delete_notice (Principal Only)
-    if action_type == "delete_notice":
+    # 3b. Execute edit_notice (Principal Only)
+    if action_type == "edit_notice":
         notice_id = str(payload.get("noticeId") or "").strip()
-        if not notice_id:
-            return _no_store_json({"error": "noticeId is required."}, 400)
-        if not delete_notice_record(notice_id):
+        updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else {}
+        if not notice_id or not updates:
+            return _no_store_json({"error": "noticeId and updates are required."}, 400)
+        updated = update_notice_record(notice_id, updates)
+        if not updated:
             return _no_store_json({"error": "Notice not found."}, 404)
         _log_audit_event(
-            "NOTICE_DELETE",
+            "NOTICE_UPDATE",
             user,
             target=notice_id,
-            details={"title": payload.get("title", ""), "actionId": action_id},
+            details={"title": updated.get("title", ""), "updatedFields": list(updates.keys()), "actionId": action_id},
             source="ai_assistant",
         )
         return _no_store_json({
             "ok": True,
-            "message": f"Deleted notice '{payload.get('title') or notice_id}'.",
+            "message": f"Updated notice '{updated.get('title')}' successfully.",
+            "refresh_targets": ["notices"],
+        })
+
+    # 4. Execute delete_notice (Principal Only — single or multiple IDs)
+    if action_type == "delete_notice":
+        raw_ids = payload.get("noticeIds") if isinstance(payload.get("noticeIds"), list) else []
+        single_id = str(payload.get("noticeId") or "").strip()
+        if not raw_ids and single_id:
+            raw_ids = [single_id]
+        target_ids = [str(nid).strip() for nid in raw_ids if str(nid).strip()]
+        if not target_ids:
+            return _no_store_json({"error": "noticeId or noticeIds is required."}, 400)
+
+        deleted_count = 0
+        for nid in target_ids:
+            if delete_notice_record(nid):
+                deleted_count += 1
+        if deleted_count == 0:
+            return _no_store_json({"error": "Notice(s) not found."}, 404)
+
+        _log_audit_event(
+            "NOTICE_DELETE",
+            user,
+            target=",".join(target_ids[:10]),
+            details={"deletedCount": deleted_count, "titles": payload.get("titles") or [payload.get("title", "")], "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": (
+                f"Deleted notice '{payload.get('title') or target_ids[0]}'."
+                if deleted_count == 1
+                else f"Deleted {deleted_count} notices from the Notice Board."
+            ),
+            "refresh_targets": ["notices"],
+        })
+
+    # 4b. Execute delete_all_notices (Principal Only)
+    if action_type == "delete_all_notices":
+        current_notices = load_notices()
+        deleted_titles = []
+        for n in current_notices:
+            nid = str(n.get("id") or "").strip()
+            if nid and delete_notice_record(nid):
+                deleted_titles.append(str(n.get("title") or nid))
+
+        _log_audit_event(
+            "NOTICE_DELETE_ALL",
+            user,
+            target="all_notices",
+            details={"deletedCount": len(deleted_titles), "titles": deleted_titles[:25], "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Deleted all {len(deleted_titles)} active notice(s) from the Website & ERP Notice Board.",
             "refresh_targets": ["notices"],
         })
 
@@ -8947,8 +9959,217 @@ def erp_ai_assistant_confirm_route():
             "receipt": payment,
         })
 
-    # 8. Execute update_student_details (Principal Only)
-    if action_type == "update_student_details":
+    # 7b. Execute update_fee (Principal Only: delete receipt, edit receipt, or update fee structure)
+    if action_type in ("update_fee", "fee_structure"):
+        mode = str(payload.get("mode") or "").strip().lower()
+        adm_input = str(payload.get("admissionNo") or "").strip()
+        if not adm_input:
+            return _no_store_json({"error": "admissionNo is required."}, 400)
+
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+        student = _find_student_by_admission_no(students, adm_input)
+        if not student:
+            return _no_store_json({"error": "Student record not found."}, 404)
+
+        adm_no = str(student.get("admissionNo") or "").strip().upper()
+        adm_tok = _normalize_admission_no_token(adm_no)
+        existing = dict(next((d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_tok), {}))
+        doc_id = str(existing.get("id") or _safe_student_doc_id(adm_no))
+        stu_is_iit = is_iit_eligible(student.get("grade"), student.get("section"))
+        payments = [dict(p) for p in (existing.get("payments") or []) if isinstance(p, dict)]
+
+        if mode in ("delete_receipt", "edit_receipt"):
+            rcp_no = str(payload.get("receiptNo") or "").strip().upper()
+            match_idx = next((i for i, p in enumerate(payments) if str(p.get("receiptNo") or "").strip().upper() == rcp_no), None)
+            if match_idx is None:
+                return _no_store_json({"error": f"Receipt {rcp_no} not found."}, 404)
+
+            if mode == "delete_receipt":
+                payments.pop(match_idx)
+                doc = {
+                    "id": doc_id,
+                    "admissionNo": adm_no,
+                    "studentName": str(student.get("studentName") or ""),
+                    "grade": str(student.get("grade") or ""),
+                    "section": str(student.get("section") or "A"),
+                    "totalFee": float(existing.get("totalFee") or 0),
+                    "iitFee": round(max(0.0, float(existing.get("iitFee") or 0)), 2) if stu_is_iit else 0.0,
+                    "concession": float(existing.get("concession") or 0),
+                    "payments": payments,
+                    "updatedAt": now_iso,
+                }
+                _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+                _log_audit_event(
+                    "FEE_RECEIPT_DELETE",
+                    user,
+                    target=f"{adm_no}/{rcp_no}",
+                    details={"receiptNo": rcp_no, "actionId": action_id},
+                    source="ai_assistant",
+                )
+                return _no_store_json({
+                    "ok": True,
+                    "message": f"Deleted fee receipt {rcp_no} for {student.get('studentName')} ({adm_no}).",
+                    "refresh_targets": ["fees"],
+                })
+
+            try:
+                amount = round(float(payload.get("amount") or 0), 2)
+                if amount <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return _no_store_json({"error": "Payment amount must be greater than 0."}, 400)
+            pay_date = _normalize_attendance_date(payload.get("date")) or payments[match_idx].get("date") or _ist_today_str()
+            fee_head = str(payload.get("feeHead") or payments[match_idx].get("feeHead") or "Tuition Fee").strip()
+            if fee_head == "IIT Fee" and not stu_is_iit:
+                return _no_store_json({"error": "IIT Fee is only applicable for Class 6 to Class 9 Section D."}, 400)
+            payment_mode = str(payload.get("paymentMode") or payments[match_idx].get("paymentMode") or "Cash").strip()
+            remarks = str(payload.get("remarks") or "").strip()
+            payments[match_idx] = {
+                **payments[match_idx],
+                "amount": amount,
+                "feeHead": fee_head,
+                "paymentMode": payment_mode,
+                "date": pay_date,
+                "remarks": remarks,
+                "updatedBy": user.get("username", ""),
+                "updatedAt": now_iso,
+            }
+            doc = {
+                "id": doc_id,
+                "admissionNo": adm_no,
+                "studentName": str(student.get("studentName") or ""),
+                "grade": str(student.get("grade") or ""),
+                "section": str(student.get("section") or "A"),
+                "totalFee": float(existing.get("totalFee") or 0),
+                "iitFee": round(max(0.0, float(existing.get("iitFee") or 0)), 2) if stu_is_iit else 0.0,
+                "concession": float(existing.get("concession") or 0),
+                "payments": payments,
+                "updatedAt": now_iso,
+            }
+            _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+            _log_audit_event(
+                "FEE_RECEIPT_EDIT",
+                user,
+                target=f"{adm_no}/{rcp_no}",
+                details={"receiptNo": rcp_no, "amount": amount, "actionId": action_id},
+                source="ai_assistant",
+            )
+            return _no_store_json({
+                "ok": True,
+                "message": f"Updated fee receipt {rcp_no} to {_ai_format_inr(amount)} for {student.get('studentName')}.",
+                "refresh_targets": ["fees"],
+            })
+
+        # update_structure
+        try:
+            total_fee = round(max(0.0, float(payload.get("totalFee") if payload.get("totalFee") is not None else existing.get("totalFee", 0))), 2)
+            iit_fee = round(max(0.0, float(payload.get("iitFee") if payload.get("iitFee") is not None else existing.get("iitFee", 0))), 2) if stu_is_iit else 0.0
+            concession = round(max(0.0, float(payload.get("concession") if payload.get("concession") is not None else existing.get("concession", 0))), 2)
+        except (TypeError, ValueError):
+            return _no_store_json({"error": "Invalid fee structure numbers."}, 400)
+
+        doc = {
+            "id": doc_id,
+            "admissionNo": adm_no,
+            "studentName": str(student.get("studentName") or ""),
+            "grade": str(student.get("grade") or ""),
+            "section": str(student.get("section") or "A"),
+            "totalFee": total_fee,
+            "iitFee": iit_fee,
+            "concession": concession,
+            "payments": payments,
+            "updatedAt": now_iso,
+        }
+        _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+        _log_audit_event(
+            "FEE_STRUCTURE_UPDATE",
+            user,
+            target=adm_no,
+            details={"totalFee": total_fee, "iitFee": iit_fee, "concession": concession, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Updated fee structure for {student.get('studentName')} ({adm_no}): Total {_ai_format_inr(total_fee)}, Concession {_ai_format_inr(concession)}.",
+            "refresh_targets": ["fees"],
+        })
+
+    # 8. Execute add_student (Principal Only)
+    if action_type == "add_student":
+        stu_name = str(payload.get("studentName") or "").strip()
+        grade = _normalize_erp_grade(payload.get("grade"))
+        section = _normalize_erp_section(payload.get("section") or "A")
+        birth_date = _normalize_dob(payload.get("birthDate") or "2015-01-01") or "2015-01-01"
+        if not stu_name or not grade or not section:
+            return _no_store_json({"error": "studentName, valid grade, and section are required."}, 400)
+
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        admission_no = str(payload.get("admissionNo") or "").strip().upper() or _next_admission_no(students)
+        if any(str(s.get("admissionNo") or "").strip().upper() == admission_no for s in students):
+            return _no_store_json({"error": f"Admission No. {admission_no} already exists."}, 409)
+
+        roll_no = str(payload.get("rollNo") or "").strip() or _next_roll_no(students, grade, section)
+        gender = "Female" if str(payload.get("gender") or "").strip().lower() == "female" else "Male"
+        doc_id = _safe_student_doc_id(admission_no)
+        new_student = {
+            "id": doc_id,
+            "admissionNo": admission_no,
+            "rollNo": roll_no,
+            "studentName": stu_name,
+            "grade": grade,
+            "section": section,
+            "stream": "IIT" if is_iit_eligible(grade, section) else "",
+            "gender": gender,
+            "guardianName": str(payload.get("guardianName") or "").strip(),
+            "phone": str(payload.get("phone") or "").strip(),
+            "email": str(payload.get("email") or "").strip(),
+            "birthDate": birth_date,
+            "address": str(payload.get("address") or "").strip(),
+            "status": "Active",
+            "createdAt": now_iso,
+            "updatedAt": now_iso,
+        }
+        _save_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id, new_student)
+        _log_audit_event(
+            "STUDENT_CREATE",
+            user,
+            target=admission_no,
+            details={"studentName": stu_name, "grade": grade, "section": section, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Added student {stu_name} ({admission_no}, {grade} - Sec {section}).",
+            "refresh_targets": ["students"],
+        })
+
+    # 9. Execute delete_student (Principal Only)
+    if action_type == "delete_student":
+        adm_input = str(payload.get("admissionNo") or "").strip()
+        if not adm_input:
+            return _no_store_json({"error": "admissionNo is required."}, 400)
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        existing = _find_student_by_admission_no(students, adm_input)
+        if not existing:
+            return _no_store_json({"error": "Student not found."}, 404)
+        doc_id = str(existing.get("id") or _safe_student_doc_id(existing["admissionNo"]))
+        _delete_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id)
+        _log_audit_event(
+            "STUDENT_DELETE",
+            user,
+            target=existing["admissionNo"],
+            details={"studentName": existing.get("studentName", ""), "grade": existing.get("grade", ""), "section": existing.get("section", ""), "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Deleted student {existing.get('studentName')} ({existing['admissionNo']}) permanently.",
+            "refresh_targets": ["students", "attendance", "marks", "fees"],
+        })
+
+    # 10. Execute update_student / update_student_details (Principal Only)
+    if action_type in ("update_student", "update_student_details"):
         adm_input = str(payload.get("admissionNo") or "").strip()
         updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else {}
         if not adm_input or not updates:

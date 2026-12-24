@@ -1270,18 +1270,33 @@ export interface ErpAiAnswerResponse {
   suggested_followups: string[];
 }
 
+export interface ErpAiClarifyResponse {
+  type: "clarify";
+  reply: string;
+  options?: string[];
+  highlights?: ErpAiHighlight[];
+  columns?: string[];
+  rows?: string[][];
+  suggested_followups?: string[];
+}
+
 export interface ErpAiActionPreviewResponse {
   type: "action_preview";
   reply: string;
   action_id: string;
   action_type: string;
   summary: string;
+  isDestructive?: boolean;
+  affectedItems?: string[];
   changes: ErpAiChange[];
   payload: Record<string, unknown>;
   whatsapp_alerts?: ErpAiWhatsappAlert[];
 }
 
-export type ErpAiAssistantResponse = ErpAiAnswerResponse | ErpAiActionPreviewResponse;
+export type ErpAiAssistantResponse =
+  | ErpAiAnswerResponse
+  | ErpAiActionPreviewResponse
+  | ErpAiClarifyResponse;
 
 export interface ErpAiConfirmResponse {
   ok: boolean;

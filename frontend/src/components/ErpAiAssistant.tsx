@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   CheckCircle2,
   Download,
   FileText,
+  HelpCircle,
   Loader2,
   Lock,
   MessageCircle,
@@ -18,6 +20,7 @@ import {
 import {
   ErpAiActionPreviewResponse,
   ErpAiAnswerResponse,
+  ErpAiClarifyResponse,
   ErpAiHistoryItem,
   ErpAiWhatsappAlert,
   ErpApiError,
@@ -40,8 +43,9 @@ interface ChatEntry {
   id: string;
   role: "user" | "assistant";
   text: string;
-  kind?: "answer" | "action_preview" | "forbidden" | "error";
+  kind?: "answer" | "clarify" | "action_preview" | "forbidden" | "error";
   answer?: ErpAiAnswerResponse;
+  clarify?: ErpAiClarifyResponse;
   preview?: ErpAiActionPreviewResponse;
   actionStatus?: ActionCardStatus;
   confirmedMessage?: string;
@@ -51,6 +55,7 @@ interface ChatEntry {
 
 const PRINCIPAL_STARTERS = [
   "Today's attendance",
+  "List all notices",
   "Class-wise pending fees",
   "Post a holiday notice",
   "Close admissions",
@@ -118,6 +123,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
   const [isSending, setIsSending] = useState(false);
   const [exportingId, setExportingId] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const lockedActionIdsRef = useRef<Set<string>>(new Set());
 
   const isAllowed = user.role === "principal" || user.role === "teacher";
   const isPrincipal = user.role === "principal";
@@ -184,7 +190,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
   const buildHistoryPayload = (entries: ChatEntry[]): ErpAiHistoryItem[] => {
     return entries
       .filter((m) => m.id !== "welcome" && m.text.trim().length > 0)
-      .slice(-8)
+      .slice(-6)
       .map((m) => ({
         role: m.role,
         text: m.text,
@@ -221,6 +227,17 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
             whatsappAlerts: res.whatsapp_alerts,
           },
         ]);
+      } else if (res.type === "clarify") {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}`,
+            role: "assistant",
+            kind: "clarify",
+            text: res.reply,
+            clarify: res,
+          },
+        ]);
       } else {
         setMessages((prev) => [
           ...prev,
@@ -253,7 +270,14 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
 
   const handleConfirmAction = async (entryId: string) => {
     const target = messages.find((m) => m.id === entryId);
-    if (!target?.preview || target.actionStatus === "confirming") return;
+    if (
+      !target?.preview ||
+      target.actionStatus !== "pending" ||
+      lockedActionIdsRef.current.has(entryId)
+    ) {
+      return;
+    }
+    lockedActionIdsRef.current.add(entryId);
 
     setMessages((prev) =>
       prev.map((m) =>
@@ -288,10 +312,11 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
       }
 
       toast({
-        title: "Updated Successfully",
+        title: "Applied Successfully",
         description: res.message,
       });
     } catch (err) {
+      lockedActionIdsRef.current.delete(entryId);
       const errMsg =
         err instanceof Error ? err.message : "Failed to apply update.";
       setMessages((prev) =>
@@ -536,12 +561,86 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                     );
                   }
 
+                  if (entry.kind === "clarify") {
+                    const clar = entry.clarify;
+                    const clarColumns = clar?.columns || [];
+                    const clarRows = clar?.rows || [];
+                    const clarChips =
+                      (clar?.options && clar.options.length > 0
+                        ? clar.options
+                        : clar?.suggested_followups) || [];
+
+                    return (
+                      <div key={entry.id} className="flex justify-start">
+                        <div className="w-full max-w-[95%] bg-white border border-sky-200 rounded-2xl rounded-bl-sm p-3.5 shadow-sm space-y-2.5 text-xs">
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-[10px] font-extrabold uppercase tracking-wider">
+                            <HelpCircle className="w-3 h-3" />
+                            <span>Clarification Needed</span>
+                          </div>
+                          <p className="text-slate-800 leading-relaxed whitespace-pre-wrap">
+                            {entry.text}
+                          </p>
+
+                          {clarColumns.length > 0 && clarRows.length > 0 && (
+                            <div className="border border-slate-200 rounded-xl overflow-x-auto">
+                              <table className="w-full text-[11px] text-left">
+                                <thead className="bg-[#244B3C] text-white text-[10px] uppercase">
+                                  <tr>
+                                    {clarColumns.map((col, idx) => (
+                                      <th key={idx} className="py-1.5 px-2.5 whitespace-nowrap font-bold">
+                                        {col}
+                                      </th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {clarRows.map((row, rIdx) => (
+                                    <tr key={rIdx} className={rIdx % 2 === 0 ? "bg-white" : "bg-slate-50/70"}>
+                                      {row.map((cell, cIdx) => (
+                                        <td key={cIdx} className="py-1.5 px-2.5 whitespace-nowrap text-slate-700">
+                                          {cell}
+                                        </td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+
+                          {clarChips.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5 pt-1 border-t border-slate-100">
+                              {clarChips.map((chip, idx) => (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  disabled={isSending}
+                                  onClick={() => submitPrompt(chip)}
+                                  className="px-2.5 py-1 rounded-full bg-[#FDF6EC] hover:bg-amber-50 border border-amber-200 text-[#244B3C] text-[11px] font-semibold transition-colors disabled:opacity-50"
+                                >
+                                  {chip}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
                   if (entry.kind === "action_preview" && entry.preview) {
                     const prev = entry.preview;
                     const status = entry.actionStatus || "pending";
                     const isConfirmed = status === "confirmed";
                     const isCancelled = status === "cancelled";
                     const isConfirming = status === "confirming";
+                    const isDestructive = Boolean(
+                      prev.isDestructive ||
+                        prev.action_type === "delete_all_notices" ||
+                        prev.action_type === "delete_student" ||
+                        prev.action_type === "delete_notice" ||
+                        prev.payload?.deleteReceipt === true
+                    );
                     const alertsWithPhone = (entry.whatsappAlerts || []).filter(
                       (a) => a.hasPhone
                     );
@@ -554,7 +653,9 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                               ? "bg-emerald-50 border-emerald-300"
                               : isCancelled
                                 ? "bg-slate-50 border-slate-200 opacity-80"
-                                : "bg-white border-amber-300"
+                                : isDestructive
+                                  ? "bg-white border-rose-300"
+                                  : "bg-white border-amber-300"
                           }`}
                         >
                           {/* Preview Card Header */}
@@ -564,21 +665,27 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                 ? "bg-emerald-100/70 border-emerald-200 text-emerald-900"
                                 : isCancelled
                                   ? "bg-slate-100 border-slate-200 text-slate-600"
-                                  : "bg-[#FDF6EC] border-amber-200 text-[#244B3C]"
+                                  : isDestructive
+                                    ? "bg-rose-50 border-rose-200 text-rose-900"
+                                    : "bg-[#FDF6EC] border-amber-200 text-[#244B3C]"
                             }`}
                           >
                             <div className="flex items-center gap-1.5 min-w-0">
                               {isConfirmed ? (
                                 <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                              ) : isDestructive ? (
+                                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
                               ) : (
                                 <Sparkles className="w-4 h-4 text-amber-600 shrink-0" />
                               )}
                               <span className="text-[11px] font-extrabold uppercase tracking-wider truncate">
                                 {isConfirmed
-                                  ? "Confirmed & Updated"
+                                  ? "Confirmed & Applied"
                                   : isCancelled
                                     ? "Action Cancelled"
-                                    : "Confirmation Required"}
+                                    : isDestructive
+                                      ? "Destructive Action • Confirm"
+                                      : "Confirmation Required"}
                               </span>
                             </div>
                             <span className="px-2 py-0.5 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono font-bold text-slate-700 shrink-0">
@@ -587,11 +694,38 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                           </div>
 
                           <div className="p-3.5 space-y-2.5 text-xs">
+                            {isDestructive && !isConfirmed && !isCancelled && (
+                              <div className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[11px] font-semibold flex items-center gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                                <span>
+                                  Permanent delete warning — please review the affected items before applying.
+                                </span>
+                              </div>
+                            )}
+
                             <p className="font-semibold text-slate-900 leading-relaxed">
                               {isConfirmed && entry.confirmedMessage
                                 ? entry.confirmedMessage
                                 : prev.summary || entry.text}
                             </p>
+
+                            {prev.affectedItems && prev.affectedItems.length > 0 && !isConfirmed && (
+                              <div className="px-2.5 py-2 rounded-xl bg-rose-50/70 border border-rose-200 text-[11px] text-rose-950 space-y-0.5">
+                                <p className="font-bold text-[10px] uppercase tracking-wider text-rose-700">
+                                  Affected Items ({prev.affectedItems.length})
+                                </p>
+                                <ul className="list-disc pl-4 space-y-0.5">
+                                  {prev.affectedItems.slice(0, 8).map((item, idx) => (
+                                    <li key={idx}>{item}</li>
+                                  ))}
+                                  {prev.affectedItems.length > 8 && (
+                                    <li className="italic text-rose-700">
+                                      +{prev.affectedItems.length - 8} more item(s)
+                                    </li>
+                                  )}
+                                </ul>
+                              </div>
+                            )}
 
                             {/* Changes Table */}
                             {prev.changes && prev.changes.length > 0 && (
@@ -613,7 +747,11 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                         <td className="py-1.5 px-2.5 text-slate-500">
                                           {chg.before}
                                         </td>
-                                        <td className="py-1.5 px-2.5 font-bold text-[#244B3C]">
+                                        <td
+                                          className={`py-1.5 px-2.5 font-bold ${
+                                            isDestructive ? "text-rose-700" : "text-[#244B3C]"
+                                          }`}
+                                        >
                                           {chg.after}
                                         </td>
                                       </tr>
@@ -676,17 +814,21 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                   type="button"
                                   disabled={isConfirming}
                                   onClick={() => handleConfirmAction(entry.id)}
-                                  className="flex-1 py-2 px-3 rounded-xl bg-[#244B3C] hover:opacity-95 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-60"
+                                  className={`flex-1 py-2 px-3 rounded-xl text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-60 ${
+                                    isDestructive
+                                      ? "bg-rose-600 hover:bg-rose-700"
+                                      : "bg-[#244B3C] hover:opacity-95"
+                                  }`}
                                 >
                                   {isConfirming ? (
                                     <>
                                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      <span>Updating...</span>
+                                      <span>Applying...</span>
                                     </>
                                   ) : (
                                     <>
                                       <Check className="w-3.5 h-3.5" />
-                                      <span>Confirm &amp; Update</span>
+                                      <span>Confirm &amp; Apply</span>
                                     </>
                                   )}
                                 </button>

@@ -1212,6 +1212,170 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(p_conf.status_code, 200)
             self.assertFalse(app_module.load_settings().get("admissions_open", True))
 
+            # 6. Unrecognized message does NOT silently return generic Overview card
+            unk_res = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "xyzzy frobnicate quux"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(unk_res.status_code, 200)
+            unk_json = json.loads(unk_res.data)
+            self.assertEqual(unk_json["type"], "clarify")
+            self.assertNotIn("Overview for Vijaya Bharathi School", unk_json["reply"])
+
+            # 7. List notices, edit notice, and destructive delete_all_notices
+            list_not = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "List all notices"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(list_not["type"], "answer")
+            self.assertGreaterEqual(len(list_not["rows"]), 1)
+
+            edit_not_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Edit notice 1: Updated Annual Exam Circular"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(edit_not_prev["type"], "action_preview")
+            self.assertEqual(edit_not_prev["action_type"], "edit_notice")
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({
+                        "action_id": edit_not_prev["action_id"],
+                        "action_type": edit_not_prev["action_type"],
+                        "payload": edit_not_prev["payload"],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+
+            del_all_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Delete all notices"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(del_all_prev["type"], "action_preview")
+            self.assertEqual(del_all_prev["action_type"], "delete_all_notices")
+            self.assertTrue(del_all_prev.get("isDestructive"))
+            self.assertEqual(len(app_module.load_notices()), len(del_all_prev["payload"]["noticeIds"]))
+
+            del_all_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": del_all_prev["action_id"],
+                    "action_type": del_all_prev["action_type"],
+                    "payload": del_all_prev["payload"],
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(del_all_conf.status_code, 200)
+            self.assertEqual(len(app_module.load_notices()), 0)
+
+            # 8. Student CRUD (add -> clarify missing phone -> update -> lookup -> filter -> delete) & Teacher 403
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Delete all notices"}),
+                    headers={"X-ERP-Token": t_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Delete student Aarav Reddy"}),
+                    headers={"X-ERP-Token": t_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+
+            clarify_stu = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Edit Aarav's phone number"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(clarify_stu["type"], "clarify")
+
+            lookup_stu = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Find student Aarav Reddy"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(lookup_stu["type"], "answer")
+            self.assertIn("9876543210", lookup_stu["reply"])
+
+            add_stu_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Add student Kiran Rao to Class 7 A, male, phone 9123456789"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(add_stu_prev["type"], "action_preview")
+            self.assertEqual(add_stu_prev["action_type"], "add_student")
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({
+                        "action_id": add_stu_prev["action_id"],
+                        "action_type": add_stu_prev["action_type"],
+                        "payload": add_stu_prev["payload"],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+
+            del_stu_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Delete student Kiran Rao"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(del_stu_prev["type"], "action_preview")
+            self.assertEqual(del_stu_prev["action_type"], "delete_student")
+            self.assertTrue(del_stu_prev.get("isDestructive"))
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({
+                        "action_id": del_stu_prev["action_id"],
+                        "action_type": del_stu_prev["action_type"],
+                        "payload": del_stu_prev["payload"],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).status_code,
+                200,
+            )
+
             audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
             self.assertTrue(os.path.exists(audit_path))
             with open(audit_path, "r", encoding="utf-8") as f:
