@@ -20,6 +20,7 @@ import {
   getErpMe,
   getStoredErpToken,
   getStoredErpUser,
+  subscribeErpDataUpdated,
 } from "@/lib/erpApi";
 import { fetchNotices, SchoolNotice } from "@/lib/firebase";
 
@@ -64,8 +65,17 @@ export default function ErpHome() {
     };
 
     load();
+    const unsubscribe = subscribeErpDataUpdated(
+      ["attendance", "students", "fees", "marks", "notices", "seats", "settings"],
+      () => {
+        if (!cancelled) {
+          void load();
+        }
+      }
+    );
     return () => {
       cancelled = true;
+      unsubscribe();
     };
   }, [setLocation]);
 

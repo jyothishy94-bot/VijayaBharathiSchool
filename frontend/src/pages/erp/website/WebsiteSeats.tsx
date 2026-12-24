@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import {
   ClassSeatConfig,
+  getBackendUrl,
   getIITSeatsConfig,
   SchoolIITSeatsConfig,
   SchoolSeatsConfig,
@@ -20,6 +21,7 @@ import {
   VALID_CLASSES,
 } from "@/lib/firebase";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
+import { subscribeErpDataUpdated } from "@/lib/erpApi";
 import { WebsiteSubShell } from "./WebsiteSubShell";
 
 const SEAT_STATUSES = [
@@ -82,9 +84,19 @@ export default function WebsiteSeats() {
     };
     loadIit();
     const interval = setInterval(loadIit, 4000);
+    const unsubscribeSync = subscribeErpDataUpdated(["seats"], () => {
+      void loadIit();
+      fetch(getBackendUrl("/api/seats"), { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (active && data) setSeatsMap(data);
+        })
+        .catch(() => undefined);
+    });
     return () => {
       active = false;
       clearInterval(interval);
+      unsubscribeSync();
     };
   }, []);
 

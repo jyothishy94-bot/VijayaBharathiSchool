@@ -33,6 +33,7 @@ import {
   getStoredErpUser,
   importErpStudentsFile,
   isIitEligible,
+  subscribeErpDataUpdated,
   updateErpStudent,
 } from "@/lib/erpApi";
 import { buildSampleStudentsXlsxBase64, saveFileToDevice } from "@/lib/nativeDownload";
@@ -297,7 +298,13 @@ export default function ErpStudents() {
       loadStudents();
     };
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    const unsubscribeSync = subscribeErpDataUpdated(["students"], () => {
+      void loadStudents();
+    });
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      unsubscribeSync();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [gradeFilter, sectionFilter, myClassOnly, searchQ]);
 

@@ -30,6 +30,7 @@ import {
   isIitEligible,
   recordFeePayment,
   saveFeeStructure,
+  subscribeErpDataUpdated,
   updateFeePayment,
 } from "@/lib/erpApi";
 
@@ -251,6 +252,13 @@ export default function ErpFees() {
     if (user && user.role !== "parent") {
       loadFees();
     }
+  }, [user, loadFees]);
+
+  useEffect(() => {
+    if (!user || user.role === "parent") return;
+    return subscribeErpDataUpdated(["fees", "students"], () => {
+      void loadFees();
+    });
   }, [user, loadFees]);
 
   if (!user || user.role === "parent") return null;

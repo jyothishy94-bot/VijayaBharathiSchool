@@ -38,6 +38,7 @@ import {
   saveClassAttendance,
   saveErpDraft,
   saveLocalErpDraft,
+  subscribeErpDataUpdated,
 } from "@/lib/erpApi";
 import { VALID_CLASSES } from "@/lib/firebase";
 
@@ -298,6 +299,18 @@ export default function ErpAttendance() {
     } else {
       loadMonthlyReport();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, effectiveGrade, effectiveSection, date, month, allTimeReport, isUnassignedTeacher]);
+
+  useEffect(() => {
+    if (isUnassignedTeacher) return;
+    return subscribeErpDataUpdated(["attendance", "students"], () => {
+      if (activeTab === "mark") {
+        void loadDailyAttendance();
+      } else {
+        void loadMonthlyReport();
+      }
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, effectiveGrade, effectiveSection, date, month, allTimeReport, isUnassignedTeacher]);
 

@@ -16,6 +16,7 @@ import {
   getBackendUrl,
 } from "@/lib/firebase";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
+import { subscribeErpDataUpdated } from "@/lib/erpApi";
 import { WebsiteSubShell } from "./WebsiteSubShell";
 
 export default function WebsiteAppSettings() {
@@ -68,8 +69,12 @@ export default function WebsiteAppSettings() {
       }
     };
     loadSettings();
+    const unsubscribeSync = subscribeErpDataUpdated(["seats", "settings"], () => {
+      void loadSettings();
+    });
     return () => {
       active = false;
+      unsubscribeSync();
     };
   }, [endpoint]);
 

@@ -38,6 +38,7 @@ import {
   saveErpDraft,
   saveLocalErpDraft,
   saveStudentAllSubjectMarks,
+  subscribeErpDataUpdated,
 } from "@/lib/erpApi";
 import { sharePdfOnWhatsApp } from "@/lib/nativeDownload";
 import { buildProgressCardPdfBase64 } from "@/lib/pdfGenerator";
@@ -339,6 +340,25 @@ export default function ErpMarks() {
       loadPreviewCard();
     }
   }, [activeTab, selectedStudentAdm, loadPreviewCard, isUnassignedTeacher]);
+
+  useEffect(() => {
+    if (isUnassignedTeacher) return;
+    return subscribeErpDataUpdated(["marks", "students"], () => {
+      void loadClassRoster();
+      if (activeTab === "entry" && selectedStudentAdm) {
+        void loadStudentMarks();
+      } else if (activeTab === "preview" && selectedStudentAdm) {
+        void loadPreviewCard();
+      }
+    });
+  }, [
+    isUnassignedTeacher,
+    activeTab,
+    selectedStudentAdm,
+    loadClassRoster,
+    loadStudentMarks,
+    loadPreviewCard,
+  ]);
 
   if (!user || user.role === "parent") return null;
 

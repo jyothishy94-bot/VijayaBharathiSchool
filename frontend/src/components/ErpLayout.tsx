@@ -7,6 +7,7 @@ import {
   erpLogoutAsync,
 } from "@/lib/erpApi";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
+import { ErpAiAssistant } from "@/components/ErpAiAssistant";
 import schoolLogo from "@assets/VBHS_IX-_D_2025-26_20260520_111509_1779255931201.jpg";
 
 interface ErpLayoutProps {
@@ -151,6 +152,10 @@ export function ErpLayout({
         onConfirm={handleConfirmLogout}
         onCancel={() => setShowLogoutConfirm(false)}
       />
+
+      {(user.role === "principal" || user.role === "teacher") && (
+        <ErpAiAssistant user={user} />
+      )}
     </div>
   );
 }

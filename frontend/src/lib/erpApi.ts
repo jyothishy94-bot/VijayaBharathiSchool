@@ -129,6 +129,14 @@ export function erpLogout(): void {
       localStorage.removeItem(ERP_TOKEN_STORAGE_KEY);
       localStorage.removeItem(ERP_USER_STORAGE_KEY);
     }
+    if (typeof sessionStorage !== "undefined") {
+      for (let i = sessionStorage.length - 1; i >= 0; i--) {
+        const key = sessionStorage.key(i);
+        if (key && key.startsWith("vbhs_erp_ai_chat::")) {
+          sessionStorage.removeItem(key);
+        }
+      }
+    }
   } catch {
     // Ignore storage errors
   }
@@ -1220,4 +1228,130 @@ export async function fetchSchoolContactPhone(): Promise<string> {
     }
   }
   return "";
+}
+
+// --- Floating ERP AI Command & Data Assistant ---
+
+export const ERP_DATA_UPDATED_EVENT = "erp-data-updated";
+
+export interface ErpAiHistoryItem {
+  role: "user" | "assistant";
+  text: string;
+}
+
+export interface ErpAiHighlight {
+  label: string;
+  value: string;
+}
+
+export interface ErpAiChange {
+  field: string;
+  before: string;
+  after: string;
+}
+
+export interface ErpAiWhatsappAlert {
+  admissionNo: string;
+  studentName: string;
+  guardianName: string;
+  phone: string;
+  waPhone: string;
+  hasPhone: boolean;
+  message: string;
+  waUrl: string;
+}
+
+export interface ErpAiAnswerResponse {
+  type: "answer";
+  reply: string;
+  highlights: ErpAiHighlight[];
+  columns: string[];
+  rows: string[][];
+  suggested_followups: string[];
+}
+
+export interface ErpAiActionPreviewResponse {
+  type: "action_preview";
+  reply: string;
+  action_id: string;
+  action_type: string;
+  summary: string;
+  changes: ErpAiChange[];
+  payload: Record<string, unknown>;
+  whatsapp_alerts?: ErpAiWhatsappAlert[];
+}
+
+export type ErpAiAssistantResponse = ErpAiAnswerResponse | ErpAiActionPreviewResponse;
+
+export interface ErpAiConfirmResponse {
+  ok: boolean;
+  message: string;
+  refresh_targets: string[];
+  whatsapp_alerts?: ErpAiWhatsappAlert[];
+}
+
+export async function sendErpAiMessage(
+  message: string,
+  history: ErpAiHistoryItem[] = []
+): Promise<ErpAiAssistantResponse> {
+  const response = await fetch(getBackendUrl("/api/erp/ai-assistant"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getErpAuthHeaders() },
+    body: JSON.stringify({ message, history }),
+  });
+
+  if (!response.ok) {
+    throw await parseError(response, "Could not reach the ERP AI Assistant.");
+  }
+
+  return response.json();
+}
+
+export async function confirmErpAiAction(payload: {
+  action_id?: string;
+  action_type: string;
+  payload: Record<string, unknown>;
+}): Promise<ErpAiConfirmResponse> {
+  const response = await fetch(getBackendUrl("/api/erp/ai-assistant/confirm"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getErpAuthHeaders() },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseError(response, "Failed to confirm AI update.");
+  }
+
+  return response.json();
+}
+
+export function dispatchErpDataUpdated(targets: string[]): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(ERP_DATA_UPDATED_EVENT, { detail: targets })
+  );
+}
+
+export function subscribeErpDataUpdated(
+  watchTargets: string[],
+  onMatch: () => void
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const watchSet = new Set(watchTargets.map((t) => t.toLowerCase()));
+  const handler = (event: Event) => {
+    const customEvent = event as CustomEvent<unknown>;
+    const detail = customEvent.detail;
+    if (!Array.isArray(detail) || detail.length === 0) {
+      onMatch();
+      return;
+    }
+    const matched = detail.some((item) =>
+      watchSet.has(String(item || "").toLowerCase())
+    );
+    if (matched) {
+      onMatch();
+    }
+  };
+  window.addEventListener(ERP_DATA_UPDATED_EVENT, handler);
+  return () => window.removeEventListener(ERP_DATA_UPDATED_EVENT, handler);
 }

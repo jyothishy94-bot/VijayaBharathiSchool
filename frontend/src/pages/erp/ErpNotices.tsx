@@ -13,7 +13,12 @@ import {
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
 import { ErpLayout } from "@/components/ErpLayout";
 import { ErpSelect } from "@/components/ErpSelect";
-import { ErpUser, getStoredErpToken, getStoredErpUser } from "@/lib/erpApi";
+import {
+  ErpUser,
+  getStoredErpToken,
+  getStoredErpUser,
+  subscribeErpDataUpdated,
+} from "@/lib/erpApi";
 import {
   createNotice,
   deleteNotice,
@@ -86,6 +91,13 @@ export default function ErpNotices() {
     if (user) {
       loadNotices();
     }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user) return;
+    return subscribeErpDataUpdated(["notices"], () => {
+      void loadNotices();
+    });
   }, [user]);
 
   if (!user) return null;

@@ -13,6 +13,7 @@ import datetime
 import threading
 import urllib.request
 import urllib.error
+import urllib.parse
 import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as xml_escape
 from flask import Flask, request, jsonify, send_file, make_response, g
@@ -1137,12 +1138,15 @@ def _append_audit_log_to_github(date_str, json_line):
             return
 
 
-def _log_audit_event(action, actor=None, target="", details=None):
+def _log_audit_event(action, actor=None, target="", details=None, source=None):
     try:
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         now_ist = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30)))
         date_str = now_ist.strftime("%Y-%m-%d")
         actor_dict = actor if isinstance(actor, dict) else {}
+        sanitized_details = _sanitize_audit_details(details) if details is not None else {}
+        if source and isinstance(sanitized_details, dict) and "source" not in sanitized_details:
+            sanitized_details["source"] = str(source)
         entry = {
             "id": f"log_{now_utc.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}",
             "timestampUtc": now_utc.isoformat().replace("+00:00", "Z"),
@@ -1152,8 +1156,10 @@ def _log_audit_event(action, actor=None, target="", details=None):
             "actorRole": str(actor_dict.get("role") or "admin"),
             "action": str(action or "").strip(),
             "target": str(target or "").strip(),
-            "details": _sanitize_audit_details(details) if details is not None else {},
+            "details": sanitized_details,
         }
+        if source:
+            entry["source"] = str(source)
 
         db_client = _get_active_firestore_db()
         if db_client is not None:
@@ -6113,6 +6119,2826 @@ def erp_exams_progress_route(admission_no):
         "availableExams": available_exams,
         "exams": exams_out,
     })
+
+
+# --- ERP AI Command & Data Assistant (Principal & Scoped Teachers Only) ---
+
+_AI_PRINCIPAL_ONLY_WRITE_ACTIONS = {
+    "post_notice",
+    "delete_notice",
+    "update_vacancies",
+    "toggle_admissions",
+    "record_fee_payment",
+    "update_student_details",
+    "fee_structure",
+    "manage_teachers",
+    "manage_admissions",
+}
+
+_AI_TEACHER_ALLOWED_WRITE_ACTIONS = {"mark_attendance", "update_marks"}
+
+_AI_READ_QUERY_TYPES = {
+    "attendance_today",
+    "attendance_summary",
+    "attendance_below_threshold",
+    "attendance_student",
+    "marks_summary",
+    "marks_student",
+    "fees_summary",
+    "fees_pending",
+    "fees_student",
+    "students_lookup",
+    "notices_list",
+    "seats_status",
+    "admissions_status",
+    "school_overview",
+}
+
+
+def _ai_format_inr(val):
+    num = float(val or 0)
+    if num.is_integer():
+        return f"₹{int(num):,}"
+    return f"₹{num:,.2f}"
+
+
+def _ai_teacher_scope_label(user):
+    t_grade = str(user.get("assignedGrade") or "").strip()
+    t_section = str(user.get("assignedSection") or "").strip().upper()
+    g_label = "All Classes" if t_grade.upper() == "ALL" else (t_grade or "Unassigned")
+    s_label = "All Sections" if t_section == "ALL" else (f"Section {t_section}" if t_section else "Unassigned")
+    return f"{g_label} - {s_label}"
+
+
+def _ai_extract_grade_section_from_text(text):
+    raw = str(text or "")
+    grade = ""
+    section = ""
+
+    if re.search(r"\blkg\b", raw, re.IGNORECASE):
+        grade = "LKG"
+    elif re.search(r"\bukg\b", raw, re.IGNORECASE):
+        grade = "UKG"
+    else:
+        m = re.search(r"\b(?:class|grade|std)\.?\s*(10|[1-9])(?:st|nd|rd|th)?\b", raw, re.IGNORECASE)
+        if not m:
+            m = re.search(r"\b(10|[1-9])(?:st|nd|rd|th)\s*(?:class|grade|std)?\b", raw, re.IGNORECASE)
+        if not m:
+            m = re.search(r"\b(10|[1-9])\s*[- ]*\s*([A-D])\b", raw, re.IGNORECASE)
+        if m:
+            grade = f"Class {m.group(1)}"
+
+    sec_m = re.search(r"\b(?:section|sec)\.?\s*([A-D])\b", raw, re.IGNORECASE)
+    if not sec_m:
+        sec_m = re.search(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|LKG|UKG)(?:st|nd|rd|th)?\s*[- ]+\s*([A-D])\b", raw, re.IGNORECASE)
+    if not sec_m:
+        sec_m = re.search(r"\b(?:10|[1-9])(?:st|nd|rd|th)?\s*[- ]*([A-D])\b", raw, re.IGNORECASE)
+    if sec_m:
+        section = sec_m.group(1).upper()
+
+    return grade, section
+
+
+def _ai_extract_json_object(raw_text):
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    escaped = False
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = text[start : idx + 1]
+                try:
+                    parsed = json.loads(candidate)
+                    if isinstance(parsed, dict):
+                        return parsed
+                except Exception:
+                    return None
+    return None
+
+
+def _call_erp_ai_gemini(api_key, system_instruction, history, user_message):
+    contents = []
+    if isinstance(history, list):
+        for item in history[-8:]:
+            if not isinstance(item, dict):
+                continue
+            txt = str(item.get("text") or item.get("content") or "").strip()
+            if not txt:
+                continue
+            role_raw = str(item.get("role") or "user").strip().lower()
+            gemini_role = "model" if role_raw in ("assistant", "model") else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": txt[:1200]}]})
+    contents.append({"role": "user", "parts": [{"text": user_message}]})
+
+    last_error = None
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+        try:
+            if requests is not None:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": contents,
+                    "generationConfig": {
+                        "maxOutputTokens": 1200,
+                        "temperature": 0.1,
+                    },
+                }
+                resp = requests.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                    json=payload,
+                    timeout=25,
+                )
+                if resp.status_code != 200:
+                    err_detail = f"HTTP {resp.status_code}"
+                    try:
+                        err_json = resp.json().get("error") or {}
+                        parts_err = [p for p in (err_json.get("status"), err_json.get("message")) if p]
+                        if parts_err:
+                            err_detail = f"HTTP {resp.status_code}: {' - '.join(parts_err)}"
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"{model_name} failed ({err_detail})")
+
+                resp_json = resp.json()
+                candidates = resp_json.get("candidates") or []
+                if candidates:
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                    reply_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                    if reply_text:
+                        return reply_text, model_name
+                raise RuntimeError(f"{model_name} returned an empty response")
+
+            if genai and genai_types:
+                client = genai.Client(api_key=api_key)
+                prompt_text = "\n".join(
+                    f"{c['role']}: {c['parts'][0]['text']}" for c in contents
+                )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt_text,
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        max_output_tokens=1200,
+                    ),
+                )
+                reply_text = (response.text or "").strip()
+                if reply_text:
+                    return reply_text, model_name
+                raise RuntimeError(f"{model_name} returned an empty response")
+
+            raise RuntimeError("No Gemini HTTP client or SDK installed on server")
+        except Exception as e:
+            last_error = _sanitize_error_reason(e, api_key)
+            print(f"ERP AI Assistant Gemini Error ({model_name}): {last_error}")
+
+    raise RuntimeError(last_error or "Gemini classification failed")
+
+
+def _ai_build_system_instruction(user, today_ist):
+    try:
+        today_dt = datetime.datetime.strptime(today_ist, "%Y-%m-%d")
+        yesterday_ist = (today_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow_ist = (today_dt + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        yesterday_ist = today_ist
+        tomorrow_ist = today_ist
+
+    role = user.get("role", "teacher")
+    scope_desc = (
+        "FULL SCHOOL-WIDE ACCESS (Principal / Admin)"
+        if role == "principal"
+        else f"STRICTLY SCOPED TEACHER ({_ai_teacher_scope_label(user)})"
+    )
+
+    return (
+        "You are the ERP AI Command & Data Planner for Vijaya Bharathi English Medium High School.\n"
+        "You understand English, Telugu (తెలుగు), and Tenglish (Romanized Telugu like 'ee roju attendance entha', 'raju absent pettu', 'admissions close cheyyi').\n"
+        f"Current User Role: {role} | Access Scope: {scope_desc}\n"
+        f"Today (IST): {today_ist} | Yesterday: {yesterday_ist} | Tomorrow: {tomorrow_ist} | Current Month: {today_ist[:7]}\n"
+        f"Valid Classes: {', '.join(VALID_CLASSES)}\n"
+        "Valid Sections: A, B, C, D\n"
+        f"Valid Exams: {', '.join(DEFAULT_EXAM_NAMES)}\n"
+        f"Valid Subjects: {', '.join(BASE_EXAM_SUBJECTS)}, IIT (Class 6-9 Sec D only)\n"
+        "Valid Notice Categories: CIRCULAR, HOLIDAY, EVENT, URGENT, EXAM\n"
+        "Valid Fee Heads: Tuition Fee, IIT Fee, Term 1 Fee, Term 2 Fee, Term 3 Fee, Transport Fee, Exam Fee, Books & Uniform, Other\n"
+        "Valid Payment Modes: Cash, UPI, Bank Transfer, Cheque\n\n"
+        "CRITICAL RULES:\n"
+        "1. Output ONLY a single valid JSON object. No markdown fences, no commentary outside JSON.\n"
+        "2. NEVER invent numbers, student names, marks, or fee balances—only classify the intent and extract structured parameters.\n"
+        "3. If user is 'teacher' and asks to modify fees, fee structure, notices, seats/vacancies, admissions toggle, student records, teacher accounts/passwords, or read/write ANY class/section outside their assigned scope, set intent='forbidden' with a clear explanation in 'reply'.\n"
+        "4. If user is greeting or asking what you can do, set intent='chat' with a warm reply matching their language (English/Telugu/Tenglish).\n"
+        "5. Classify data questions as intent='read' with query_type in:\n"
+        "   attendance_today, attendance_summary, attendance_below_threshold, attendance_student,\n"
+        "   marks_summary, marks_student, fees_summary, fees_pending, fees_student,\n"
+        "   students_lookup, notices_list, seats_status, admissions_status, school_overview.\n"
+        "6. Classify state-changing commands as intent='write' with action_type in:\n"
+        "   mark_attendance, update_marks, post_notice, delete_notice,\n"
+        "   update_vacancies, toggle_admissions, record_fee_payment, update_student_details.\n"
+        "7. Always normalize dates to YYYY-MM-DD, month to YYYY-MM, class to 'Class 1'..'Class 10'/'LKG'/'UKG', section to A/B/C/D.\n\n"
+        "JSON Schema:\n"
+        "{\n"
+        '  "intent": "read" | "write" | "chat" | "forbidden",\n'
+        '  "query_type": "<one of read query types or empty string>",\n'
+        '  "action_type": "<one of write action types or empty string>",\n'
+        '  "params": {\n'
+        '    "grade": "", "section": "", "date": "", "month": "", "all_time": false, "threshold": 75,\n'
+        '    "student_query": "", "admission_no": "", "roll_no": "",\n'
+        '    "exam_name": "", "subject": "",\n'
+        '    "absent_students": [], "present_students": [], "mark_all_status": "",\n'
+        '    "day_type": "working", "holiday_reason": "", "apply_all_classes": false,\n'
+        '    "marks_updates": [{"student": "", "subject": "", "examScore": null, "internalScore": null, "score": null, "absent": false}],\n'
+        '    "notice_title": "", "notice_description": "", "notice_category": "CIRCULAR", "notice_date": "", "notice_id": "",\n'
+        '    "seats": null, "seat_status": "", "iit_total": null, "is_iit": false,\n'
+        '    "admissions_open": null, "admissions_closed_message": "",\n'
+        '    "amount": null, "fee_head": "Tuition Fee", "payment_mode": "Cash", "remarks": "",\n'
+        '    "student_updates": {}\n'
+        "  },\n"
+        '  "reply": "Short response in user language (used for chat/forbidden/intro)",\n'
+        '  "suggested_followups": ["short followup 1", "short followup 2"]\n'
+        "}"
+    )
+
+
+def _ai_fallback_plan(message, user, today_ist):
+    raw = str(message or "").strip()
+    low = raw.lower()
+    role = user.get("role", "teacher")
+
+    try:
+        today_dt = datetime.datetime.strptime(today_ist, "%Y-%m-%d")
+        yesterday_ist = (today_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        tomorrow_ist = (today_dt + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    except ValueError:
+        yesterday_ist = today_ist
+        tomorrow_ist = today_ist
+
+    date_val = today_ist
+    date_m = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", raw)
+    if date_m:
+        date_val = date_m.group(1)
+    elif any(k in low for k in ("yesterday", "ninna", "నిన్న")):
+        date_val = yesterday_ist
+    elif any(k in low for k in ("tomorrow", "repu", "రేపు")):
+        date_val = tomorrow_ist
+
+    grade, section = _ai_extract_grade_section_from_text(raw)
+    adm_m = re.search(r"\b(VBHS[-_]?\d+)\b", raw, re.IGNORECASE)
+    adm_no = adm_m.group(1).upper() if adm_m else ""
+
+    exam_name = ""
+    exam_m = re.search(r"\b(FA[- ]?[1-4]|SA[- ]?[1-2])\b", raw, re.IGNORECASE)
+    if exam_m:
+        tok = exam_m.group(1).upper().replace(" ", "")
+        if "-" not in tok:
+            tok = f"{tok[:2]}-{tok[2:]}"
+        exam_name = tok
+
+    subject = ""
+    for subj in list(BASE_EXAM_SUBJECTS) + ["IIT"]:
+        if subj.lower() in low:
+            subject = subj
+            break
+    if not subject and any(w in low for w in ("math", "maths")):
+        subject = "Mathematics"
+    elif not subject and "social" in low:
+        subject = "Social Studies"
+    elif not subject and "bio" in low:
+        subject = "Biology"
+    elif not subject and "phy" in low:
+        subject = "Physics"
+
+    params = {
+        "grade": grade,
+        "section": section,
+        "date": date_val,
+        "month": today_ist[:7],
+        "all_time": any(k in low for k in ("all time", "overall", "academic year")),
+        "threshold": 75,
+        "student_query": "",
+        "admission_no": adm_no,
+        "roll_no": "",
+        "exam_name": exam_name or "FA-1",
+        "subject": subject,
+        "absent_students": [],
+        "present_students": [],
+        "mark_all_status": "",
+        "day_type": "working",
+        "holiday_reason": "",
+        "apply_all_classes": False,
+        "marks_updates": [],
+        "notice_title": "",
+        "notice_description": "",
+        "notice_category": "CIRCULAR",
+        "notice_date": date_val,
+        "notice_id": "",
+        "seats": None,
+        "seat_status": "",
+        "iit_total": None,
+        "is_iit": "iit" in low,
+        "admissions_open": None,
+        "admissions_closed_message": "",
+        "amount": None,
+        "fee_head": "IIT Fee" if "iit fee" in low else "Tuition Fee",
+        "payment_mode": "UPI" if "upi" in low else ("Bank Transfer" if "bank" in low else ("Cheque" if "cheque" in low else "Cash")),
+        "remarks": "",
+        "student_updates": {},
+    }
+
+    # Check greetings
+    if re.match(r"^(hi|hello|hey|namaste|namaskaram|good morning|good afternoon|good evening|help|what can you do)\b", low):
+        return {
+            "intent": "chat",
+            "query_type": "",
+            "action_type": "",
+            "params": params,
+            "reply": (
+                f"Hello {user.get('name', '')}! I am your {'Principal Copilot' if role == 'principal' else 'Teacher Assistant'}. "
+                "Ask me about attendance, marks, fees, students, notices, or request updates in English, Telugu, or Tenglish."
+            ).strip(),
+            "suggested_followups": (
+                ["Today's attendance", "Class-wise pending fees", "Live notices", "Seat availability"]
+                if role == "principal"
+                else ["Today's attendance in my class", "Students below 75% in my class", "Mark my section present today"]
+            ),
+        }
+
+    # Teacher account / password operations (always restricted)
+    if any(k in low for k in ("teacher account", "teacher login", "teacher password", "create teacher", "delete teacher", "reset teacher", "deactivate teacher")):
+        return {
+            "intent": "write",
+            "query_type": "",
+            "action_type": "manage_teachers",
+            "params": params,
+            "reply": "",
+            "suggested_followups": [],
+        }
+
+    # Admissions toggle
+    if "admission" in low and any(k in low for k in ("close", "stop", "disable", "open", "enable", "start", "reopen", "toggle", "bandh")):
+        is_close = any(k in low for k in ("close", "stop", "disable", "bandh"))
+        params["admissions_open"] = not is_close
+        return {
+            "intent": "write",
+            "query_type": "",
+            "action_type": "toggle_admissions",
+            "params": params,
+            "reply": "",
+            "suggested_followups": [],
+        }
+
+    # Post / Delete Notice
+    if any(k in low for k in ("notice", "circular")) and any(k in low for k in ("delete", "remove")):
+        title_part = re.sub(r"^.*?\b(?:delete|remove)\s+(?:the\s+)?(?:notice|circular)\b[:\-\s]*", "", raw, flags=re.IGNORECASE).strip()
+        params["notice_title"] = title_part
+        return {"intent": "write", "query_type": "", "action_type": "delete_notice", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("notice", "circular")) and any(k in low for k in ("post", "publish", "add", "create", "issue", "send", "pettu", "veyyi")):
+        if "holiday" in low or "selavu" in low:
+            params["notice_category"] = "HOLIDAY"
+        elif "exam" in low:
+            params["notice_category"] = "EXAM"
+        elif "urgent" in low:
+            params["notice_category"] = "URGENT"
+        elif "event" in low:
+            params["notice_category"] = "EVENT"
+        body = ""
+        if ":" in raw:
+            body = raw.split(":", 1)[1].strip()
+        elif not re.match(r"^(?:post|publish|add|create)\s+(?:a\s+)?(?:holiday\s+)?(?:notice|circular)\.?$", low):
+            cleaned = re.sub(r"\b(?:post|publish|add|create|issue|a|an|new|holiday|exam|urgent|event|notice|circular|please)\b", " ", raw, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip(" :-")
+            if len(cleaned) >= 4:
+                body = cleaned
+        if body:
+            parts = [p.strip() for p in re.split(r"\s*[-–|]\s*", body, maxsplit=1) if p.strip()]
+            params["notice_title"] = parts[0][:80]
+            params["notice_description"] = parts[1] if len(parts) > 1 else parts[0]
+        return {"intent": "write", "query_type": "", "action_type": "post_notice", "params": params, "reply": "", "suggested_followups": []}
+
+    # Seat / vacancy updates
+    if any(k in low for k in ("seat", "seats", "vacancy", "vacancies")) and any(k in low for k in ("set", "update", "change", "make", "increase", "decrease", "pettu")):
+        nums = [int(n) for n in re.findall(r"(?<!class\s)(?<!grade\s)\b(\d+)\b(?!\s*(?:st|nd|rd|th))", low)]
+        if nums:
+            val = nums[-1]
+            if params["is_iit"]:
+                params["iit_total"] = val
+            else:
+                params["seats"] = val
+        return {"intent": "write", "query_type": "", "action_type": "update_vacancies", "params": params, "reply": "", "suggested_followups": []}
+
+    # Fee payment / structure
+    if any(k in low for k in ("fee", "fees", "payment", "receipt", "tuition")) and any(k in low for k in ("collect", "record", "pay", "paid", "add", "receive", "structure", "set")):
+        if "structure" in low or "set " in low:
+            return {"intent": "write", "query_type": "", "action_type": "fee_structure", "params": params, "reply": "", "suggested_followups": []}
+        amt_m = re.search(r"(?:₹|rs\.?\s*|amount\s+)?(\d+(?:\.\d{1,2})?)", low)
+        if amt_m:
+            params["amount"] = float(amt_m.group(1))
+        if not adm_no:
+            for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40})$", raw, re.IGNORECASE)
+            if for_m:
+                params["student_query"] = for_m.group(1).strip()
+        return {"intent": "write", "query_type": "", "action_type": "record_fee_payment", "params": params, "reply": "", "suggested_followups": []}
+
+    # Update marks
+    if (
+        (any(k in low for k in ("mark", "marks", "score")) and any(k in low for k in ("set", "update", "enter", "change", "give", "pettu", "to ")))
+        or ("absent" in low and (exam_name or subject) and any(k in low for k in ("mark", "set", "enter", "update")))
+    ):
+        if "absent" not in low or exam_name or subject:
+            score_m = re.search(r"\bto\s+(\d+(?:\.\d+)?)\b", low)
+            stu_tok = adm_no
+            if not stu_tok:
+                for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40}?)(?:\s+to\b|\s+in\b|$)", raw, re.IGNORECASE)
+                if for_m:
+                    stu_tok = for_m.group(1).strip()
+            if not stu_tok and "absent" in low:
+                abs_m = re.search(r"\b(?:mark|set)\s+([A-Za-z][A-Za-z\s.]{1,40}?)\s+absent\b", raw, re.IGNORECASE)
+                if abs_m:
+                    stu_tok = abs_m.group(1).strip()
+            if score_m or "absent" in low:
+                params["marks_updates"] = [{
+                    "student": stu_tok,
+                    "subject": subject or "Mathematics",
+                    "score": None if "absent" in low else float(score_m.group(1)),
+                    "absent": "absent" in low,
+                }]
+            return {"intent": "write", "query_type": "", "action_type": "update_marks", "params": params, "reply": "", "suggested_followups": []}
+
+    # Mark attendance
+    if any(k in low for k in ("mark ", "pettu", "declare")) and any(k in low for k in ("present", "absent", "attendance", "holiday", "selavu")):
+        if "holiday" in low or "selavu" in low:
+            params["day_type"] = "holiday"
+            params["apply_all_classes"] = any(k in low for k in ("all class", "whole school", "entire school", "school holiday"))
+            reason_m = re.search(r"(?:reason|for|due to)[:\s]+(.+)$", raw, re.IGNORECASE)
+            params["holiday_reason"] = reason_m.group(1).strip() if reason_m else "School Holiday"
+        elif "absent" in low and not any(k in low for k in ("all absent", "section absent", "everyone absent")):
+            m_abs = re.search(r"\b(?:mark|set)\s+(.+?)\s+absent\b", raw, re.IGNORECASE)
+            if m_abs:
+                cand = re.sub(r"\b(today|yesterday|in|class\s+\d+|section\s+[a-d])\b", "", m_abs.group(1), flags=re.IGNORECASE).strip()
+                if cand:
+                    params["absent_students"] = [x.strip() for x in re.split(r"\s*(?:,|and)\s*", cand) if x.strip()]
+        else:
+            params["mark_all_status"] = "Absent" if "all absent" in low else "Present"
+        return {"intent": "write", "query_type": "", "action_type": "mark_attendance", "params": params, "reply": "", "suggested_followups": []}
+
+    # Update student details
+    if any(k in low for k in ("student", "phone", "guardian", "address")) and any(k in low for k in ("update", "change", "edit")):
+        return {"intent": "write", "query_type": "", "action_type": "update_student_details", "params": params, "reply": "", "suggested_followups": []}
+
+    # Read queries
+    if any(k in low for k in ("below", "less than", "shortage", "defaulter")) and any(k in low for k in ("75", "60", "attendance", "%")):
+        th_m = re.search(r"(\d+)\s*%", low)
+        if th_m:
+            params["threshold"] = int(th_m.group(1))
+        return {"intent": "read", "query_type": "attendance_below_threshold", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("attendance", "haajaru", "present", "absent")):
+        if adm_no:
+            return {"intent": "read", "query_type": "attendance_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        if any(k in low for k in ("monthly", "summary", "report", "percentage", "%")):
+            return {"intent": "read", "query_type": "attendance_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        return {"intent": "read", "query_type": "attendance_today", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("fee", "fees", "pending", "balance", "due", "collection", "receipt")):
+        if adm_no:
+            return {"intent": "read", "query_type": "fees_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        if "pending" in low or "due" in low or "balance" in low:
+            return {"intent": "read", "query_type": "fees_pending" if "student" in low or grade else "fees_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        return {"intent": "read", "query_type": "fees_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("mark", "marks", "progress", "topper", "result", "exam", "fa-", "sa-", "fa1", "sa1")):
+        if adm_no:
+            return {"intent": "read", "query_type": "marks_student", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        return {"intent": "read", "query_type": "marks_summary", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("notice", "notices", "circular", "announcement")):
+        return {"intent": "read", "query_type": "notices_list", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("seat", "seats", "vacancy", "vacancies")):
+        return {"intent": "read", "query_type": "seats_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if "admission" in low:
+        return {"intent": "read", "query_type": "admissions_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    if any(k in low for k in ("student", "students", "roster", "strength", "iit")):
+        return {"intent": "read", "query_type": "students_lookup", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    return {"intent": "read", "query_type": "school_overview", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+
+def _ai_resolve_student(students, query="", admission_no="", roll_no="", grade="", section=""):
+    scoped = list(students)
+    if grade:
+        scoped = [s for s in scoped if s.get("grade") == grade]
+    if section:
+        scoped = [s for s in scoped if str(s.get("section") or "A").upper() == section.upper()]
+
+    if admission_no:
+        exact = _find_student_by_admission_no(scoped, admission_no)
+        if exact:
+            return exact, []
+        # Also check full list if grade/section filter caused miss (caller enforces scope)
+        exact_any = _find_student_by_admission_no(students, admission_no)
+        if exact_any:
+            return exact_any, []
+
+    if roll_no:
+        clean_roll = str(roll_no).strip().lstrip("0") or "0"
+        roll_matches = [
+            s for s in scoped
+            if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
+            and str(s.get("rollNo") or "").strip() != ""
+        ]
+        if len(roll_matches) == 1:
+            return roll_matches[0], []
+        if len(roll_matches) > 1:
+            return None, roll_matches
+
+    q = str(query or "").strip()
+    if q:
+        # Check if q is actually an admission number or roll number
+        adm_match = _find_student_by_admission_no(scoped, q)
+        if adm_match:
+            return adm_match, []
+        roll_m = re.match(r"^(?:roll\s*(?:no\.?)?\s*)?#?(\d{1,3})$", q, re.IGNORECASE)
+        if roll_m:
+            clean_roll = roll_m.group(1).lstrip("0") or "0"
+            r_matches = [
+                s for s in scoped
+                if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_roll
+                and str(s.get("rollNo") or "").strip() != ""
+            ]
+            if len(r_matches) == 1:
+                return r_matches[0], []
+            if len(r_matches) > 1:
+                return None, r_matches
+
+        q_low = q.lower()
+        exact_names = [s for s in scoped if str(s.get("studentName") or "").strip().lower() == q_low]
+        if len(exact_names) == 1:
+            return exact_names[0], []
+        if len(exact_names) > 1:
+            return None, exact_names
+
+        partial_names = [s for s in scoped if q_low in str(s.get("studentName") or "").strip().lower()]
+        if len(partial_names) == 1:
+            return partial_names[0], []
+        if len(partial_names) > 1:
+            return None, partial_names
+
+    return None, []
+
+
+def _ai_format_student_disambiguation(matches, query_label):
+    rows = [
+        [
+            str(s.get("admissionNo") or ""),
+            str(s.get("rollNo") or "—"),
+            str(s.get("studentName") or ""),
+            str(s.get("grade") or ""),
+            str(s.get("section") or "A"),
+        ]
+        for s in matches[:15]
+    ]
+    return {
+        "type": "answer",
+        "reply": f"Multiple students matched '{query_label}'. Please specify the exact Admission No. or Class & Section:",
+        "highlights": [{"label": "Matches Found", "value": str(len(matches))}],
+        "columns": ["Admission No", "Roll", "Student Name", "Class", "Section"],
+        "rows": rows,
+        "suggested_followups": [
+            f"{matches[0].get('admissionNo')} details" if matches else "List students"
+        ],
+    }
+
+
+def _ai_check_teacher_rbac(user, plan, raw_message):
+    """Enforce strict teacher class/section & Principal-only protections. Returns (error_msg, status) or None."""
+    if user.get("role") != "teacher":
+        return None
+
+    t_grade = str(user.get("assignedGrade") or "").strip()
+    t_section = str(user.get("assignedSection") or "").strip().upper()
+    if not t_grade or not t_section:
+        return ("No class/section scope assigned to your teacher account. Contact Principal.", 403)
+
+    scope_label = _ai_teacher_scope_label(user)
+    intent = str(plan.get("intent") or "").strip().lower()
+    action_type = str(plan.get("action_type") or "").strip().lower()
+    query_type = str(plan.get("query_type") or "").strip().lower()
+    params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
+    low = str(raw_message or "").lower()
+
+    if intent == "forbidden":
+        msg = str(plan.get("reply") or "").strip() or (
+            f"Access denied. Your teacher account is strictly scoped to {scope_label}. "
+            "Teachers cannot modify fees, teacher accounts, other sections, or school-wide website settings."
+        )
+        return (msg, 403)
+
+    # Reject teacher attempts to manage teacher accounts or website/admin settings or fees
+    if any(k in low for k in ("teacher account", "teacher login", "teacher password", "create teacher", "delete teacher", "reset teacher")):
+        return ("Access denied. Teacher accounts and passwords can only be managed by the Principal.", 403)
+
+    if intent == "write" or action_type:
+        if action_type in _AI_PRINCIPAL_ONLY_WRITE_ACTIONS or action_type not in _AI_TEACHER_ALLOWED_WRITE_ACTIONS:
+            reason_map = {
+                "post_notice": "Only the Principal can publish notices via the AI Assistant.",
+                "delete_notice": "Only the Principal can delete notices via the AI Assistant.",
+                "update_vacancies": "Only the Principal can modify vacancy seat counts.",
+                "toggle_admissions": "Only the Principal can open or close online admissions.",
+                "record_fee_payment": "Only the Principal can record or modify fee payments.",
+                "fee_structure": "Only the Principal can modify fee structures.",
+                "update_student_details": "Only the Principal can edit student profile records.",
+                "manage_teachers": "Only the Principal can manage teacher accounts.",
+                "manage_admissions": "Only the Principal can manage website admissions.",
+            }
+            return (
+                reason_map.get(
+                    action_type,
+                    f"Access denied. Teachers can only view or update attendance and marks within {scope_label}.",
+                ),
+                403,
+            )
+
+        if bool(params.get("apply_all_classes")):
+            return ("Access denied. Applying holidays or changes across all classes is restricted to the Principal.", 403)
+
+    # Check if teacher asked for "class-wise" or "all classes" across school when restricted
+    if (
+        (t_grade.upper() != "ALL" or t_section != "ALL")
+        and any(k in low for k in ("class-wise", "classwise", "all classes", "whole school", "entire school", "other section", "other class"))
+    ):
+        return (
+            f"Access denied. School-wide or multi-section queries are restricted to the Principal. Your account is scoped to {scope_label}.",
+            403,
+        )
+
+    # Validate explicit grade/section in both parsed params and raw prompt text
+    txt_grade, txt_section = _ai_extract_grade_section_from_text(raw_message)
+    req_grade_raw = str(params.get("grade") or txt_grade or "").strip()
+    req_sec_raw = str(params.get("section") or txt_section or "").strip().upper()
+
+    norm_grade = ""
+    if req_grade_raw and req_grade_raw.upper() != "ALL":
+        norm_grade = _normalize_erp_grade(req_grade_raw) or req_grade_raw
+    norm_section = ""
+    if req_sec_raw and req_sec_raw != "ALL":
+        norm_section = _normalize_erp_section(req_sec_raw)
+
+    if norm_grade or norm_section:
+        check_grade = norm_grade or ("Class 9" if t_grade.upper() == "ALL" else t_grade)
+        check_sec = norm_section or ("A" if t_section == "ALL" else t_section)
+        access_err = _check_teacher_class_access(user, check_grade, check_sec)
+        if access_err:
+            return (access_err[0].get("error") or f"Access denied. Limited to {scope_label}.", 403)
+
+    if query_type == "admissions_status" and any(k in low for k in ("applicant", "application", "pending review")):
+        return ("Access denied. Website admission applications can only be reviewed by the Principal.", 403)
+
+    adm_param = str(params.get("admission_no") or "").strip()
+    if adm_param:
+        all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        target_stu = _find_student_by_admission_no(all_students, adm_param)
+        if target_stu:
+            stu_err = _check_teacher_class_access(user, target_stu.get("grade"), target_stu.get("section"))
+            if stu_err:
+                return (stu_err[0].get("error") or f"Access denied. Limited to {scope_label}.", 403)
+
+    return None
+
+
+def _ai_resolve_scope_filters(user, params):
+    """Resolve effective (grade_filter, section_filter) for read queries."""
+    role = user.get("role")
+    raw_g = str(params.get("grade") or "").strip()
+    raw_s = str(params.get("section") or "").strip().upper()
+
+    grade_filter = ""
+    if raw_g and raw_g.upper() != "ALL":
+        grade_filter = _normalize_erp_grade(raw_g) or raw_g
+    section_filter = ""
+    if raw_s and raw_s != "ALL":
+        section_filter = _normalize_erp_section(raw_s)
+
+    if role == "teacher":
+        t_grade = str(user.get("assignedGrade") or "").strip()
+        t_section = str(user.get("assignedSection") or "").strip().upper()
+        if t_grade.upper() != "ALL":
+            grade_filter = t_grade
+        if t_section != "ALL":
+            section_filter = t_section
+
+    return grade_filter, section_filter
+
+
+def _ai_build_whatsapp_alerts(absent_students, grade, section, date_str):
+    alerts = []
+    try:
+        parsed_d = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+        formatted_date = parsed_d.strftime("%-d %b %Y")
+    except Exception:
+        formatted_date = date_str
+
+    for stu in absent_students:
+        raw_phone = str(stu.get("phone") or "").strip()
+        digits = re.sub(r"\D", "", raw_phone)
+        wa_phone = f"91{digits}" if len(digits) == 10 else (digits if len(digits) >= 10 else "")
+        gender = str(stu.get("gender") or "").strip().lower()
+        relation = "son" if gender == "male" else ("daughter" if gender == "female" else "ward")
+        parent_name = str(stu.get("guardianName") or "").strip() or "Parent"
+        msg = (
+            f"Dear {parent_name},\n\n"
+            f"Your {relation} {stu.get('studentName', '')} ({grade}, Section {section}) was marked absent on {formatted_date}.\n\n"
+            "If your child is not absent or in case of any query, kindly inform the school management or contact +91 94405 83566.\n\n"
+            "- VIJAYA BHARATHI E.M. HIGH SCHOOL"
+        )
+        alerts.append({
+            "admissionNo": str(stu.get("admissionNo") or ""),
+            "studentName": str(stu.get("studentName") or ""),
+            "guardianName": parent_name,
+            "phone": raw_phone,
+            "waPhone": wa_phone,
+            "hasPhone": bool(wa_phone),
+            "message": msg,
+            "waUrl": f"https://wa.me/{wa_phone}?text={urllib.parse.quote(msg)}" if wa_phone else "",
+        })
+    return alerts
+
+
+def _ai_handle_read_query(user, plan, raw_message):
+    query_type = str(plan.get("query_type") or "school_overview").strip().lower()
+    params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
+    role = user.get("role")
+    today_ist = _ist_today_str()
+    grade_filter, section_filter = _ai_resolve_scope_filters(user, params)
+
+    all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+    active_students = [
+        s for s in all_students
+        if s.get("status", "Active") == "Active"
+        and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
+    ]
+    scoped_students = [
+        s for s in active_students
+        if (not grade_filter or s.get("grade") == grade_filter)
+        and (not section_filter or str(s.get("section") or "A").upper() == section_filter)
+    ]
+
+    # 1. Attendance Today / Specific Date
+    if query_type == "attendance_today":
+        date_str = _normalize_attendance_date(params.get("date")) or today_ist
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+
+        # Single class/section view if both grade and section resolved (always true for single-section teacher)
+        if grade_filter and section_filter:
+            day_info = _resolve_date_day_status(all_attendance, grade_filter, section_filter, date_str)
+            if day_info["isHoliday"]:
+                return {
+                    "type": "answer",
+                    "reply": f"{grade_filter} - Section {section_filter} on {date_str} is marked as a Holiday ({day_info['holidayReason']}).",
+                    "highlights": [
+                        {"label": "Class & Section", "value": f"{grade_filter} - Sec {section_filter}"},
+                        {"label": "Date", "value": date_str},
+                        {"label": "Day Status", "value": f"Holiday ({day_info['holidayReason']})"},
+                        {"label": "Active Students", "value": str(len(scoped_students))},
+                    ],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": ["Monthly attendance summary", "Students below 75% attendance"],
+                }
+
+            recs = (day_info["doc"] or {}).get("records") or {}
+            present_count = 0
+            absent_count = 0
+            rows = []
+            for stu in scoped_students:
+                adm = str(stu.get("admissionNo") or "").strip().upper()
+                st = _normalize_attendance_status(recs.get(adm)) if day_info["alreadyMarked"] else "Pending"
+                if st == "Present":
+                    present_count += 1
+                elif st == "Absent":
+                    absent_count += 1
+                rows.append([
+                    str(stu.get("rollNo") or "—"),
+                    adm,
+                    str(stu.get("studentName") or ""),
+                    st or "Pending",
+                    str(stu.get("phone") or "—") if st == "Absent" else "—",
+                ])
+
+            status_label = "Marked" if day_info["alreadyMarked"] else "Not Marked Yet"
+            pct = round((present_count / len(scoped_students)) * 100, 1) if (day_info["alreadyMarked"] and scoped_students) else 0
+            reply_msg = (
+                f"Attendance for {grade_filter} - Section {section_filter} on {date_str} is {status_label}: "
+                f"{present_count} Present, {absent_count} Absent out of {len(scoped_students)} active students."
+                if day_info["alreadyMarked"]
+                else f"Attendance for {grade_filter} - Section {section_filter} on {date_str} has not been submitted yet ({len(scoped_students)} active students)."
+            )
+            return {
+                "type": "answer",
+                "reply": reply_msg,
+                "highlights": [
+                    {"label": "Status", "value": status_label},
+                    {"label": "Total", "value": str(len(scoped_students))},
+                    {"label": "Present", "value": str(present_count) if day_info["alreadyMarked"] else "—"},
+                    {"label": "Absent", "value": str(absent_count) if day_info["alreadyMarked"] else "—"},
+                    {"label": "Attendance %", "value": f"{pct}%" if day_info["alreadyMarked"] else "—"},
+                ],
+                "columns": ["Roll", "Admission No", "Student Name", "Status", "Parent Phone"],
+                "rows": rows,
+                "suggested_followups": (
+                    ["Students below 75% in my class", "Mark my section present today"]
+                    if role == "teacher"
+                    else ["Students below 75% attendance", f"Mark {grade_filter} {section_filter} present today"]
+                ),
+            }
+
+        # Multi-class breakdown (Principal or wildcard teacher)
+        pairs_map = {}
+        for stu in scoped_students:
+            g = str(stu.get("grade") or "")
+            s = str(stu.get("section") or "A").upper()
+            if g:
+                pairs_map.setdefault((g, s), []).append(stu)
+
+        sorted_pairs = sorted(pairs_map.keys(), key=lambda p: (ERP_GRADE_ORDER.get(p[0], 999), p[1]))
+        total_active = len(scoped_students)
+        total_present = 0
+        total_absent = 0
+        marked_sections = 0
+        holiday_sections = 0
+        rows = []
+
+        for g, s in sorted_pairs:
+            cls_list = pairs_map[(g, s)]
+            day_info = _resolve_date_day_status(all_attendance, g, s, date_str)
+            if day_info["isHoliday"]:
+                holiday_sections += 1
+                rows.append([g, f"Sec {s}", f"Holiday ({day_info['holidayReason']})", str(len(cls_list)), "—", "—", "—"])
+            elif day_info["alreadyMarked"]:
+                marked_sections += 1
+                recs = (day_info["doc"] or {}).get("records") or {}
+                p_cnt = sum(1 for st in cls_list if _normalize_attendance_status(recs.get(str(st.get("admissionNo") or "").upper())) == "Present")
+                a_cnt = sum(1 for st in cls_list if _normalize_attendance_status(recs.get(str(st.get("admissionNo") or "").upper())) == "Absent")
+                total_present += p_cnt
+                total_absent += a_cnt
+                pct = round((p_cnt / len(cls_list)) * 100, 1) if cls_list else 0
+                rows.append([g, f"Sec {s}", "Marked", str(len(cls_list)), str(p_cnt), str(a_cnt), f"{pct}%"])
+            else:
+                rows.append([g, f"Sec {s}", "Pending", str(len(cls_list)), "—", "—", "—"])
+
+        overall_marked_total = total_present + total_absent
+        overall_pct = round((total_present / overall_marked_total) * 100, 1) if overall_marked_total else 0
+        return {
+            "type": "answer",
+            "reply": (
+                f"Attendance snapshot for {date_str}: {marked_sections}/{len(sorted_pairs)} sections marked "
+                f"({total_present} Present, {total_absent} Absent, {holiday_sections} Holiday)."
+            ),
+            "highlights": [
+                {"label": "Date", "value": date_str},
+                {"label": "Total Students", "value": str(total_active)},
+                {"label": "Marked Sections", "value": f"{marked_sections}/{len(sorted_pairs)}"},
+                {"label": "Present / Absent", "value": f"{total_present} / {total_absent}"},
+                {"label": "Overall %", "value": f"{overall_pct}%" if overall_marked_total else "—"},
+            ],
+            "columns": ["Class", "Section", "Status", "Total", "Present", "Absent", "Attendance %"],
+            "rows": rows,
+            "suggested_followups": ["Students below 75% attendance", "Class-wise pending fees"],
+        }
+
+    # 2. Attendance Summary & Below Threshold
+    if query_type in ("attendance_below_threshold", "attendance_summary"):
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+        all_time = bool(params.get("all_time"))
+        month_str = "all" if all_time else (_normalize_attendance_month(params.get("month"), today_ist) or today_ist[:7])
+        try:
+            threshold = float(params.get("threshold") or 75)
+        except (TypeError, ValueError):
+            threshold = 75.0
+
+        # Index attendance docs by (grade, section)
+        docs_by_pair = {}
+        for d in all_attendance:
+            if month_str != "all" and not str(d.get("date") or "").startswith(month_str):
+                continue
+            key = (str(d.get("grade") or ""), str(d.get("section") or "A").upper())
+            docs_by_pair.setdefault(key, []).append(d)
+
+        summary_rows = []
+        pct_sum = 0.0
+        pct_count = 0
+        for stu in scoped_students:
+            adm = str(stu.get("admissionNo") or "").strip().upper()
+            g = str(stu.get("grade") or "")
+            s = str(stu.get("section") or "A").upper()
+            pair_docs = docs_by_pair.get((g, s), [])
+            working_docs = [doc for doc in pair_docs if not _is_holiday_doc(doc)]
+            holiday_docs = [doc for doc in pair_docs if _is_holiday_doc(doc)]
+            statuses = []
+            for doc in working_docs:
+                st = _normalize_attendance_status((doc.get("records") or {}).get(adm))
+                if st:
+                    statuses.append(st)
+            stats = _compute_attendance_counts(statuses, holidays_count=len(holiday_docs))
+            if stats["workingDays"] > 0:
+                pct_sum += stats["percentage"]
+                pct_count += 1
+            summary_rows.append({
+                "admissionNo": adm,
+                "rollNo": str(stu.get("rollNo") or "—"),
+                "studentName": str(stu.get("studentName") or ""),
+                "grade": g,
+                "section": s,
+                **stats,
+            })
+
+        avg_pct = round(pct_sum / pct_count, 1) if pct_count else 0.0
+        period_label = "All Time" if month_str == "all" else month_str
+
+        if query_type == "attendance_below_threshold":
+            below = [r for r in summary_rows if r["workingDays"] > 0 and r["percentage"] < threshold]
+            below.sort(key=lambda r: (r["percentage"], r["studentName"]))
+            rows = [
+                [r["admissionNo"], r["rollNo"], r["studentName"], r["grade"], f"Sec {r['section']}", str(r["workingDays"]), str(r["present"]), str(r["absent"]), f"{r['percentage']}%"]
+                for r in below[:60]
+            ]
+            reply_msg = (
+                f"Found {len(below)} student(s) below {int(threshold) if threshold.is_integer() else threshold}% attendance ({period_label})."
+                if below
+                else (
+                    f"No students are below {int(threshold) if threshold.is_integer() else threshold}% attendance for {period_label}."
+                    if pct_count > 0
+                    else f"No working-day attendance has been recorded yet for {period_label}."
+                )
+            )
+            return {
+                "type": "answer",
+                "reply": reply_msg,
+                "highlights": [
+                    {"label": "Period", "value": period_label},
+                    {"label": "Students Checked", "value": str(len(summary_rows))},
+                    {"label": f"Below {int(threshold)}%", "value": str(len(below))},
+                    {"label": "Avg Attendance", "value": f"{avg_pct}%" if pct_count else "—"},
+                ],
+                "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Working Days", "Present", "Absent", "%"],
+                "rows": rows,
+                "suggested_followups": ["Today's attendance", "All-time attendance summary"],
+            }
+
+        summary_rows.sort(key=lambda r: (r["percentage"], ERP_GRADE_ORDER.get(r["grade"], 999), r["section"], r["rollNo"]))
+        rows = [
+            [r["admissionNo"], r["rollNo"], r["studentName"], r["grade"], f"Sec {r['section']}", str(r["workingDays"]), str(r["present"]), str(r["absent"]), f"{r['percentage']}%"]
+            for r in summary_rows[:60]
+        ]
+        return {
+            "type": "answer",
+            "reply": f"Attendance summary for {period_label}: {len(summary_rows)} student(s), average attendance {avg_pct}%.",
+            "highlights": [
+                {"label": "Period", "value": period_label},
+                {"label": "Students", "value": str(len(summary_rows))},
+                {"label": "With Records", "value": str(pct_count)},
+                {"label": "Average %", "value": f"{avg_pct}%" if pct_count else "—"},
+            ],
+            "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Working Days", "Present", "Absent", "%"],
+            "rows": rows,
+            "suggested_followups": ["Students below 75% attendance", "Today's attendance"],
+        }
+
+    # 3. Single Student Attendance
+    if query_type == "attendance_student":
+        stu, matches = _ai_resolve_student(
+            scoped_students,
+            query=params.get("student_query"),
+            admission_no=params.get("admission_no"),
+            roll_no=params.get("roll_no"),
+            grade=grade_filter,
+            section=section_filter,
+        )
+        if matches:
+            return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
+        if not stu:
+            return {
+                "type": "answer",
+                "reply": "I could not find a matching student in your accessible roster. Please provide the student's Admission No. or full name.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Today's attendance", "List students"],
+            }
+
+        adm = str(stu.get("admissionNo") or "").strip().upper()
+        stu_g = str(stu.get("grade") or "")
+        stu_s = str(stu.get("section") or "A").upper()
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+        docs_by_date = {}
+        for doc in all_attendance:
+            dv = str(doc.get("date") or "").strip()
+            if not dv:
+                continue
+            recs = doc.get("records") or {}
+            if (doc.get("grade") == stu_g and str(doc.get("section") or "A").upper() == stu_s) or adm in recs:
+                docs_by_date[dv] = doc
+
+        logs = []
+        working_statuses = []
+        holidays_cnt = 0
+        for dv in sorted(docs_by_date.keys(), reverse=True):
+            doc = docs_by_date[dv]
+            if _is_holiday_doc(doc):
+                holidays_cnt += 1
+                logs.append([dv, "Holiday", str(doc.get("holidayReason") or "Holiday")])
+            else:
+                st = _normalize_attendance_status((doc.get("records") or {}).get(adm))
+                if st:
+                    working_statuses.append(st)
+                    logs.append([dv, st, "—"])
+
+        stats = _compute_attendance_counts(working_statuses, holidays_cnt)
+        return {
+            "type": "answer",
+            "reply": (
+                f"{stu.get('studentName')} ({adm}, {stu_g} - Sec {stu_s}) has {stats['percentage']}% attendance "
+                f"({stats['present']} Present / {stats['workingDays']} Working Days)."
+            ),
+            "highlights": [
+                {"label": "Student", "value": f"{stu.get('studentName')} ({adm})"},
+                {"label": "Working Days", "value": str(stats["workingDays"])},
+                {"label": "Present / Absent", "value": f"{stats['present']} / {stats['absent']}"},
+                {"label": "Attendance %", "value": f"{stats['percentage']}%"},
+            ],
+            "columns": ["Date", "Status", "Remarks"],
+            "rows": logs[:20],
+            "suggested_followups": [f"Marks for {adm}", f"Fees for {adm}" if role == "principal" else "Today's attendance"],
+        }
+
+    # 4. Marks Lookup / Summary
+    if query_type in ("marks_student", "marks_summary"):
+        all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+        req_exam = _canonical_exam_name(params.get("exam_name"))
+        req_subject = _canonical_subject_name(params.get("subject")) if params.get("subject") else ""
+
+        if query_type == "marks_student" or params.get("admission_no") or params.get("student_query"):
+            stu, matches = _ai_resolve_student(
+                scoped_students,
+                query=params.get("student_query"),
+                admission_no=params.get("admission_no"),
+                roll_no=params.get("roll_no"),
+                grade=grade_filter,
+                section=section_filter,
+            )
+            if matches:
+                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
+            if stu:
+                adm = str(stu.get("admissionNo") or "").strip().upper()
+                adm_tok = _normalize_admission_no_token(adm)
+                stu_g = str(stu.get("grade") or "")
+                stu_s = str(stu.get("section") or "A").upper()
+                rows = []
+                total_obt = 0.0
+                total_max = 0.0
+                for doc in all_exams:
+                    if doc.get("grade") != stu_g or str(doc.get("section") or "A").upper() != stu_s:
+                        continue
+                    ex_name = str(doc.get("examName") or "")
+                    if req_exam and ex_name.lower() != req_exam.lower():
+                        continue
+                    subj = str(doc.get("subject") or "")
+                    if req_subject and subj.lower() != req_subject.lower():
+                        continue
+                    scheme = _get_subject_scheme(ex_name, stu_g, stu_s, subj)
+                    if not scheme["eligible"]:
+                        continue
+                    marks_map = doc.get("marks") or {}
+                    entry = marks_map.get(adm) or next((v for k, v in marks_map.items() if _normalize_admission_no_token(k) == adm_tok), None)
+                    if not isinstance(entry, dict):
+                        continue
+                    ex_s, int_s, tot_s, ab = _extract_subject_scores(entry, scheme)
+                    if not ab and tot_s is None:
+                        continue
+                    t_max = scheme["totalMax"]
+                    pct = round((tot_s / t_max) * 100, 1) if (tot_s is not None and t_max > 0) else 0.0
+                    grade_l = "AB" if ab else _calculate_grade(pct)
+                    total_max += t_max
+                    if tot_s is not None:
+                        total_obt += tot_s
+                    rows.append([
+                        ex_name,
+                        scheme["subject"],
+                        "AB" if ab else (str(ex_s) if scheme["hasInternals"] else str(tot_s)),
+                        "—" if not scheme["hasInternals"] else ("AB" if ab else str(int_s)),
+                        "AB" if ab else f"{tot_s}/{t_max}",
+                        f"{pct}%" if not ab else "—",
+                        grade_l,
+                    ])
+
+                overall_pct = round((total_obt / total_max) * 100, 1) if total_max > 0 else 0.0
+                return {
+                    "type": "answer",
+                    "reply": (
+                        f"Marks report for {stu.get('studentName')} ({adm}, {stu_g} - Sec {stu_s}): "
+                        f"{round(total_obt, 1)}/{round(total_max, 1)} ({overall_pct}%)."
+                        if rows
+                        else f"No saved exam marks found for {stu.get('studentName')} ({adm}){f' in {req_exam}' if req_exam else ''}."
+                    ),
+                    "highlights": [
+                        {"label": "Student", "value": f"{stu.get('studentName')} ({adm})"},
+                        {"label": "Subjects Recorded", "value": str(len(rows))},
+                        {"label": "Total", "value": f"{round(total_obt, 1)}/{round(total_max, 1)}" if total_max else "—"},
+                        {"label": "Overall %", "value": f"{overall_pct}%" if total_max else "—"},
+                    ],
+                    "columns": ["Exam", "Subject", "Exam Score", "Internal", "Total", "%", "Grade"],
+                    "rows": rows,
+                    "suggested_followups": ["Attendance of this student", "Class marks summary"],
+                }
+
+        # Class/Exam/Subject Summary
+        target_exam = req_exam or "FA-1"
+        matching_docs = [
+            d for d in all_exams
+            if str(d.get("examName") or "").strip().lower() == target_exam.lower()
+            and (not grade_filter or d.get("grade") == grade_filter)
+            and (not section_filter or str(d.get("section") or "A").upper() == section_filter)
+            and (not req_subject or str(d.get("subject") or "").strip().lower() == req_subject.lower())
+            and (role != "teacher" or not _check_teacher_class_access(user, d.get("grade"), d.get("section")))
+        ]
+        rows = []
+        all_pcts = []
+        for doc in matching_docs:
+            g = str(doc.get("grade") or "")
+            s = str(doc.get("section") or "A").upper()
+            subj = str(doc.get("subject") or "")
+            scheme = _get_subject_scheme(target_exam, g, s, subj)
+            if not scheme["eligible"]:
+                continue
+            marks_map = doc.get("marks") or {}
+            scores = []
+            ab_cnt = 0
+            pass_cnt = 0
+            for entry in marks_map.values():
+                _, _, tot_s, ab = _extract_subject_scores(entry, scheme)
+                if ab:
+                    ab_cnt += 1
+                elif tot_s is not None:
+                    scores.append(tot_s)
+                    pct = (tot_s / scheme["totalMax"]) * 100 if scheme["totalMax"] > 0 else 0
+                    all_pcts.append(pct)
+                    if pct >= 35.0:
+                        pass_cnt += 1
+            avg_score = round(sum(scores) / len(scores), 1) if scores else 0
+            rows.append([
+                g,
+                f"Sec {s}",
+                scheme["subject"],
+                str(len(scores)),
+                str(ab_cnt),
+                f"{avg_score}/{scheme['totalMax']}" if scores else "—",
+                f"{pass_cnt}/{len(scores)}" if scores else "—",
+            ])
+
+        overall_avg = round(sum(all_pcts) / len(all_pcts), 1) if all_pcts else 0.0
+        return {
+            "type": "answer",
+            "reply": (
+                f"{target_exam} marks summary across {len(rows)} subject record(s) (average {overall_avg}%)."
+                if rows
+                else f"No saved marks found for {target_exam}{' in ' + grade_filter if grade_filter else ''} yet."
+            ),
+            "highlights": [
+                {"label": "Exam", "value": target_exam},
+                {"label": "Subject Sheets", "value": str(len(rows))},
+                {"label": "Entries Graded", "value": str(len(all_pcts))},
+                {"label": "Average %", "value": f"{overall_avg}%" if all_pcts else "—"},
+            ],
+            "columns": ["Class", "Section", "Subject", "Appeared", "Absent", "Avg Score", "Passed"],
+            "rows": rows[:60],
+            "suggested_followups": [f"SA-1 marks summary", "Students below 75% attendance"],
+        }
+
+    # 5. Fees Summary / Pending / Student Ledger
+    if query_type in ("fees_summary", "fees_pending", "fees_student"):
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+        fee_by_adm = {_normalize_admission_no_token(d.get("admissionNo") or d.get("id")): d for d in fee_docs}
+
+        if query_type == "fees_student" or params.get("admission_no") or params.get("student_query"):
+            stu, matches = _ai_resolve_student(
+                scoped_students,
+                query=params.get("student_query"),
+                admission_no=params.get("admission_no"),
+                roll_no=params.get("roll_no"),
+                grade=grade_filter,
+                section=section_filter,
+            )
+            if matches:
+                return _ai_format_student_disambiguation(matches, params.get("student_query") or params.get("roll_no"))
+            if stu:
+                adm_tok = _normalize_admission_no_token(stu.get("admissionNo"))
+                view = _build_student_fee_view(stu, fee_by_adm.get(adm_tok))
+                rows = [
+                    [p.get("receiptNo", "—"), p.get("date", "—"), p.get("feeHead", "Tuition Fee"), p.get("paymentMode", "Cash"), _ai_format_inr(p.get("amount", 0)), p.get("remarks", "—") or "—"]
+                    for p in view["payments"]
+                ]
+                return {
+                    "type": "answer",
+                    "reply": (
+                        f"Fee ledger for {view['studentName']} ({view['admissionNo']}, {view['grade']} - Sec {view['section']}): "
+                        f"Net Fee {_ai_format_inr(view['netFee'])}, Paid {_ai_format_inr(view['paidAmount'])}, Balance Due {_ai_format_inr(view['balanceDue'])}."
+                    ),
+                    "highlights": [
+                        {"label": "Net Fee", "value": _ai_format_inr(view["netFee"])},
+                        {"label": "Paid", "value": _ai_format_inr(view["paidAmount"])},
+                        {"label": "Balance Due", "value": _ai_format_inr(view["balanceDue"])},
+                        {"label": "Receipts", "value": str(len(view["payments"]))},
+                    ],
+                    "columns": ["Receipt No", "Date", "Fee Head", "Mode", "Amount", "Remarks"],
+                    "rows": rows,
+                    "suggested_followups": (
+                        [f"Record fee payment for {view['admissionNo']}", "Class-wise pending fees"]
+                        if role == "principal"
+                        else ["Today's attendance in my class"]
+                    ),
+                }
+
+        ledgers = [
+            _build_student_fee_view(stu, fee_by_adm.get(_normalize_admission_no_token(stu.get("admissionNo"))))
+            for stu in scoped_students
+        ]
+        total_exp = sum(v["netFee"] for v in ledgers)
+        total_col = sum(v["paidAmount"] for v in ledgers)
+        total_pen = sum(v["balanceDue"] for v in ledgers)
+        pending_count = sum(1 for v in ledgers if v["balanceDue"] > 0)
+
+        # Class-wise summary when Principal queries across classes without filtering a single class
+        if role == "principal" and not grade_filter and query_type == "fees_summary":
+            by_class = {}
+            for v in ledgers:
+                g = v["grade"] or "Other"
+                b = by_class.setdefault(g, {"count": 0, "expected": 0.0, "collected": 0.0, "pending": 0.0, "pendingStudents": 0})
+                b["count"] += 1
+                b["expected"] += v["netFee"]
+                b["collected"] += v["paidAmount"]
+                b["pending"] += v["balanceDue"]
+                if v["balanceDue"] > 0:
+                    b["pendingStudents"] += 1
+
+            rows = []
+            for cls_name in sorted(by_class.keys(), key=lambda c: ERP_GRADE_ORDER.get(c, 999)):
+                b = by_class[cls_name]
+                rows.append([
+                    cls_name,
+                    str(b["count"]),
+                    _ai_format_inr(b["expected"]),
+                    _ai_format_inr(b["collected"]),
+                    _ai_format_inr(b["pending"]),
+                    str(b["pendingStudents"]),
+                ])
+
+            return {
+                "type": "answer",
+                "reply": (
+                    f"Class-wise fee summary across {len(ledgers)} active students: "
+                    f"{_ai_format_inr(total_col)} collected, {_ai_format_inr(total_pen)} pending ({pending_count} students with dues)."
+                ),
+                "highlights": [
+                    {"label": "Total Expected", "value": _ai_format_inr(total_exp)},
+                    {"label": "Collected", "value": _ai_format_inr(total_col)},
+                    {"label": "Pending Due", "value": _ai_format_inr(total_pen)},
+                    {"label": "Students w/ Dues", "value": str(pending_count)},
+                ],
+                "columns": ["Class", "Students", "Expected", "Collected", "Pending Due", "Due Students"],
+                "rows": rows,
+                "suggested_followups": ["Students with pending fees", "Today's attendance"],
+            }
+
+        # Student-level pending list
+        sorted_ledgers = sorted(
+            [v for v in ledgers if (query_type != "fees_pending" or v["balanceDue"] > 0)],
+            key=lambda v: (-v["balanceDue"], ERP_GRADE_ORDER.get(v["grade"], 999), v["section"], v["studentName"]),
+        )
+        rows = [
+            [v["admissionNo"], v["studentName"], v["grade"], f"Sec {v['section']}", _ai_format_inr(v["netFee"]), _ai_format_inr(v["paidAmount"]), _ai_format_inr(v["balanceDue"])]
+            for v in sorted_ledgers[:60]
+        ]
+        return {
+            "type": "answer",
+            "reply": (
+                f"Fee ledger for {len(ledgers)} student(s): {_ai_format_inr(total_col)} collected, "
+                f"{_ai_format_inr(total_pen)} pending across {pending_count} student(s)."
+            ),
+            "highlights": [
+                {"label": "Expected", "value": _ai_format_inr(total_exp)},
+                {"label": "Collected", "value": _ai_format_inr(total_col)},
+                {"label": "Pending Due", "value": _ai_format_inr(total_pen)},
+                {"label": "Due Students", "value": str(pending_count)},
+            ],
+            "columns": ["Admission No", "Student Name", "Class", "Section", "Net Fee", "Paid", "Balance Due"],
+            "rows": rows,
+            "suggested_followups": ["Today's attendance", "Students below 75% attendance"],
+        }
+
+    # 6. Students Lookup
+    if query_type == "students_lookup":
+        q_str = str(params.get("student_query") or params.get("admission_no") or "").strip().lower()
+        matches = scoped_students
+        if q_str:
+            matches = [
+                s for s in scoped_students
+                if q_str in str(s.get("admissionNo") or "").lower()
+                or q_str in str(s.get("studentName") or "").lower()
+                or q_str in str(s.get("guardianName") or "").lower()
+                or q_str in str(s.get("phone") or "").lower()
+            ]
+        iit_cnt = sum(1 for s in matches if is_iit_eligible(s.get("grade"), s.get("section")))
+        rows = [
+            [
+                str(s.get("admissionNo") or ""),
+                str(s.get("rollNo") or "—"),
+                str(s.get("studentName") or ""),
+                str(s.get("grade") or ""),
+                f"Sec {s.get('section') or 'A'}",
+                "IIT" if is_iit_eligible(s.get("grade"), s.get("section")) else "General",
+                str(s.get("phone") or "—"),
+            ]
+            for s in matches[:60]
+        ]
+        return {
+            "type": "answer",
+            "reply": f"Found {len(matches)} active student(s){' matching ' + q_str if q_str else ''}.",
+            "highlights": [
+                {"label": "Students Shown", "value": str(len(matches))},
+                {"label": "IIT Track", "value": str(iit_cnt)},
+            ],
+            "columns": ["Admission No", "Roll", "Student Name", "Class", "Section", "Track", "Phone"],
+            "rows": rows,
+            "suggested_followups": ["Today's attendance", "Students below 75% attendance"],
+        }
+
+    # 7. Notices List
+    if query_type == "notices_list":
+        notices = load_notices()
+        rows = [
+            [str(n.get("date") or ""), str(n.get("category") or "CIRCULAR"), str(n.get("title") or ""), str(n.get("content") or n.get("description") or "")]
+            for n in notices
+        ]
+        return {
+            "type": "answer",
+            "reply": f"There are currently {len(notices)} live notice(s) on the School Notice Board.",
+            "highlights": [{"label": "Active Circulars", "value": str(len(notices))}],
+            "columns": ["Date", "Category", "Title", "Message"],
+            "rows": rows,
+            "suggested_followups": ["Post a holiday notice", "Seat availability"] if role == "principal" else ["Today's attendance"],
+        }
+
+    # 8. Seats & Admissions Status
+    if query_type in ("seats_status", "admissions_status"):
+        seats = load_seats()
+        settings = load_settings()
+        adm_open = bool(settings.get("admissions_open", True))
+        total_seats = sum(int((seats.get(cls) or {}).get("availableSeats") or 0) for cls in VALID_CLASSES)
+        rows = []
+        for cls in VALID_CLASSES:
+            info = seats.get(cls, {"availableSeats": 0, "status": "House Full"})
+            iit_txt = "—"
+            if cls in ("Class 6", "Class 7", "Class 8", "Class 9"):
+                iit_cfg = (settings.get("iit_seats") or {}).get(cls, {"total": 10, "allocated": 0})
+                rem = max(0, int(iit_cfg.get("total", 10)) - int(iit_cfg.get("allocated", 0)))
+                iit_txt = f"{rem}/{iit_cfg.get('total', 10)}"
+            rows.append([cls, str(info.get("availableSeats", 0)), str(info.get("status", "House Full")), iit_txt])
+
+        highlights = [
+            {"label": "Admissions", "value": "OPEN" if adm_open else "CLOSED"},
+            {"label": "Total Open Seats", "value": str(total_seats)},
+        ]
+        if role == "principal":
+            applications = load_admissions()
+            pending_apps = sum(1 for a in applications if a.get("status") == "Pending Review")
+            approved_apps = sum(1 for a in applications if a.get("status") == "Approved")
+            highlights.extend([
+                {"label": "Applications", "value": str(len(applications))},
+                {"label": "Pending Review", "value": str(pending_apps)},
+                {"label": "Approved", "value": str(approved_apps)},
+            ])
+
+        return {
+            "type": "answer",
+            "reply": (
+                f"Online Admissions are currently {'OPEN' if adm_open else 'CLOSED'}. "
+                f"Total available seats across classes: {total_seats}."
+            ),
+            "highlights": highlights,
+            "columns": ["Class", "Open Seats", "Status", "IIT Remaining"],
+            "rows": rows,
+            "suggested_followups": (
+                ["Close admissions" if adm_open else "Open admissions", "Class-wise pending fees"]
+                if role == "principal"
+                else ["Today's attendance"]
+            ),
+        }
+
+    # 9. School / Class Overview (default)
+    notices = load_notices()
+    settings = load_settings()
+    classes_set = {s.get("grade") for s in scoped_students if s.get("grade")}
+    iit_count = sum(1 for s in scoped_students if is_iit_eligible(s.get("grade"), s.get("section")))
+    highlights = [
+        {"label": "Active Students", "value": str(len(scoped_students))},
+        {"label": "Classes Covered", "value": str(len(classes_set))},
+        {"label": "IIT Track", "value": str(iit_count)},
+        {"label": "Live Notices", "value": str(len(notices))},
+    ]
+    if role == "principal":
+        highlights.append({"label": "Admissions", "value": "OPEN" if settings.get("admissions_open", True) else "CLOSED"})
+
+    return {
+        "type": "answer",
+        "reply": (
+            f"Overview for {'Vijaya Bharathi School' if role == 'principal' else _ai_teacher_scope_label(user)}: "
+            f"{len(scoped_students)} active student(s) across {len(classes_set)} class(es), {len(notices)} active notice(s)."
+        ),
+        "highlights": highlights,
+        "columns": [],
+        "rows": [],
+        "suggested_followups": (
+            ["Today's attendance", "Class-wise pending fees", "Students below 75% attendance", "Seat availability"]
+            if role == "principal"
+            else ["Today's attendance in my class", "Students below 75% in my class", "Mark my section present today"]
+        ),
+    }
+
+
+def _ai_prepare_write_preview(user, plan, raw_message):
+    action_type = str(plan.get("action_type") or "").strip().lower()
+    params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
+    role = user.get("role")
+    today_ist = _ist_today_str()
+
+    # 1. mark_attendance
+    if action_type == "mark_attendance":
+        day_type = str(params.get("day_type") or "working").strip().lower()
+        if day_type not in ("working", "holiday"):
+            day_type = "working"
+        date_str = _normalize_attendance_date(params.get("date")) or today_ist
+        apply_all = bool(params.get("apply_all_classes")) and role == "principal"
+
+        grade, section, access_err = _resolve_grade_section_for_user(
+            user, params.get("grade"), params.get("section"), default_grade="", default_section=""
+        )
+        if access_err:
+            return jsonify({"error": access_err[0].get("error"), "reply": access_err[0].get("error")}), access_err[1]
+
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+
+        if day_type == "holiday":
+            holiday_reason = str(params.get("holiday_reason") or "").strip() or "School Holiday"
+            if apply_all:
+                pairs = {
+                    (_normalize_erp_grade(s.get("grade")), _normalize_erp_section(s.get("section")))
+                    for s in all_students
+                    if _normalize_erp_grade(s.get("grade")) and _normalize_erp_section(s.get("section"))
+                }
+                if not pairs:
+                    pairs = {("Class 9", "A")}
+                return _no_store_json({
+                    "type": "action_preview",
+                    "reply": f"Ready to mark {date_str} as a school-wide Holiday ({holiday_reason}) across {len(pairs)} class/section rosters.",
+                    "action_id": f"act_{uuid.uuid4().hex[:10]}",
+                    "action_type": "mark_attendance",
+                    "summary": f"Mark Holiday ({holiday_reason}) on {date_str} for ALL {len(pairs)} classes/sections",
+                    "changes": [
+                        {"field": "Date", "before": "Working Day / Unmarked", "after": date_str},
+                        {"field": "Day Type", "before": "Working", "after": f"Holiday ({holiday_reason})"},
+                        {"field": "Scope", "before": "All Classes", "after": f"{len(pairs)} Class/Section Rosters"},
+                    ],
+                    "payload": {
+                        "dayType": "holiday",
+                        "date": date_str,
+                        "holidayReason": holiday_reason,
+                        "applyAllClasses": True,
+                        "grade": grade or "Class 9",
+                        "section": section or "A",
+                    },
+                })
+
+            if not grade or not section:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": "Please specify the Class and Section (or say 'all classes') to mark a holiday.",
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": [f"Mark {date_str} holiday for all classes: School Holiday"],
+                })
+
+            day_info = _resolve_date_day_status(all_attendance, grade, section, date_str)
+            if role == "teacher" and day_info["alreadyMarked"]:
+                err_txt = "Attendance for this date is already submitted and locked. Only the Principal can modify it."
+                return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
+
+            before_state = f"Holiday ({day_info['holidayReason']})" if day_info["isHoliday"] else ("Marked Working Day" if day_info["alreadyMarked"] else "Not Marked")
+            return _no_store_json({
+                "type": "action_preview",
+                "reply": f"Ready to mark {grade} - Section {section} on {date_str} as Holiday ({holiday_reason}).",
+                "action_id": f"act_{uuid.uuid4().hex[:10]}",
+                "action_type": "mark_attendance",
+                "summary": f"Mark {grade} - Section {section} on {date_str} as Holiday: {holiday_reason}",
+                "changes": [
+                    {"field": "Class & Section", "before": before_state, "after": f"{grade} - Section {section}"},
+                    {"field": "Day Status", "before": before_state, "after": f"Holiday ({holiday_reason})"},
+                ],
+                "payload": {
+                    "dayType": "holiday",
+                    "grade": grade,
+                    "section": section,
+                    "date": date_str,
+                    "holidayReason": holiday_reason,
+                    "applyAllClasses": False,
+                },
+            })
+
+        # Working day roll call
+        if not grade or not section:
+            # Try resolving unique student across school if absent_students has 1 student
+            abs_list = params.get("absent_students") or []
+            if len(abs_list) == 1 and role == "principal":
+                stu, matches = _ai_resolve_student(
+                    [s for s in all_students if s.get("status", "Active") == "Active"],
+                    query=abs_list[0],
+                )
+                if matches:
+                    return _no_store_json(_ai_format_student_disambiguation(matches, abs_list[0]))
+                if stu:
+                    grade = str(stu.get("grade") or "")
+                    section = str(stu.get("section") or "A").upper()
+            if not grade or not section:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": "Please specify the Class and Section for attendance (e.g., 'Mark Class 9 A present today' or 'Mark Raju absent in Class 9 A').",
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": ["Mark Class 9 A present today", "Today's attendance"],
+                })
+
+        day_info = _resolve_date_day_status(all_attendance, grade, section, date_str)
+        if role == "teacher" and day_info["alreadyMarked"]:
+            err_txt = "Attendance for this date is already submitted and locked. Only the Principal can modify it."
+            return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
+
+        class_students = [
+            s for s in all_students
+            if s.get("grade") == grade
+            and str(s.get("section") or "A").upper() == section
+            and s.get("status", "Active") == "Active"
+        ]
+        if not class_students:
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"No active students found in {grade} - Section {section}. Add students first before marking attendance.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Today's attendance"],
+            })
+
+        existing_records = ((day_info["doc"] or {}).get("records") or {}) if (day_info["alreadyMarked"] and not day_info["isHoliday"]) else {}
+        mark_all = _normalize_attendance_status(params.get("mark_all_status"))
+
+        next_records = {}
+        for stu in class_students:
+            adm = str(stu.get("admissionNo") or "").strip().upper()
+            if mark_all:
+                next_records[adm] = mark_all
+            elif day_info["alreadyMarked"] and not day_info["isHoliday"]:
+                prev = _normalize_attendance_status(existing_records.get(adm))
+                next_records[adm] = prev or "Present"
+            else:
+                next_records[adm] = "Present"
+
+        absent_targets = params.get("absent_students") or []
+        present_targets = params.get("present_students") or []
+        unresolved = []
+
+        for q_item in absent_targets:
+            stu, matches = _ai_resolve_student(class_students, query=str(q_item))
+            if matches:
+                return _no_store_json(_ai_format_student_disambiguation(matches, str(q_item)))
+            if not stu:
+                unresolved.append(str(q_item))
+            else:
+                next_records[str(stu.get("admissionNo") or "").strip().upper()] = "Absent"
+
+        for q_item in present_targets:
+            stu, matches = _ai_resolve_student(class_students, query=str(q_item))
+            if matches:
+                return _no_store_json(_ai_format_student_disambiguation(matches, str(q_item)))
+            if not stu:
+                unresolved.append(str(q_item))
+            else:
+                next_records[str(stu.get("admissionNo") or "").strip().upper()] = "Present"
+
+        if unresolved:
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"Could not find student(s) {', '.join(unresolved)} in {grade} - Section {section}. Please check the name, roll number, or Admission No.",
+                "highlights": [],
+                "columns": [],
+                "rows": [
+                    [str(s.get("rollNo") or "—"), str(s.get("admissionNo") or ""), str(s.get("studentName") or "")]
+                    for s in class_students[:25]
+                ],
+                "suggested_followups": [f"Mark {grade} {section} present today"],
+            })
+
+        present_cnt = sum(1 for v in next_records.values() if v == "Present")
+        absent_cnt = sum(1 for v in next_records.values() if v == "Absent")
+        absent_objs = [s for s in class_students if next_records.get(str(s.get("admissionNo") or "").strip().upper()) == "Absent"]
+        whatsapp_alerts = _ai_build_whatsapp_alerts(absent_objs, grade, section, date_str)
+        alerts_ready = sum(1 for a in whatsapp_alerts if a["hasPhone"])
+
+        changes = [
+            {"field": "Class & Section", "before": "Marked" if day_info["alreadyMarked"] else "Unmarked", "after": f"{grade} - Sec {section} ({date_str})"},
+            {"field": "Roll Call Summary", "before": f"{len(class_students)} students", "after": f"{present_cnt} Present, {absent_cnt} Absent"},
+        ]
+        for stu in class_students:
+            adm = str(stu.get("admissionNo") or "").strip().upper()
+            prev_st = _normalize_attendance_status(existing_records.get(adm)) if day_info["alreadyMarked"] else "Unmarked"
+            new_st = next_records[adm]
+            if absent_targets or present_targets:
+                if prev_st != new_st or new_st == "Absent":
+                    changes.append({"field": f"{stu.get('studentName')} ({adm})", "before": prev_st or "Unmarked", "after": new_st})
+        if absent_objs:
+            changes.append({
+                "field": "WhatsApp Absent Alerts",
+                "before": "—",
+                "after": f"{alerts_ready}/{len(absent_objs)} absent student(s) have parent phone for 1-tap WhatsApp alert",
+            })
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Here is the attendance plan for {grade} - Section {section} on {date_str}:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "mark_attendance",
+            "summary": f"Save attendance for {grade} - Sec {section} ({date_str}): {present_cnt} Present, {absent_cnt} Absent",
+            "changes": changes[:25],
+            "whatsapp_alerts": whatsapp_alerts,
+            "payload": {
+                "dayType": "working",
+                "grade": grade,
+                "section": section,
+                "date": date_str,
+                "records": next_records,
+            },
+        })
+
+    # 2. update_marks
+    if action_type == "update_marks":
+        exam_name = _canonical_exam_name(params.get("exam_name") or "FA-1")
+        updates_in = params.get("marks_updates") if isinstance(params.get("marks_updates"), list) else []
+        if not updates_in:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "Please specify the student, exam (e.g., FA-1 or SA-1), subject, and marks — for example: 'Update FA-1 Mathematics marks for Aarav to 22'.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["FA-1 marks summary"],
+            })
+
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        active_students = [
+            s for s in all_students
+            if s.get("status", "Active") == "Active"
+            and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
+        ]
+        all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+
+        grade_in = _normalize_erp_grade(params.get("grade")) if params.get("grade") else ""
+        sec_in = _normalize_erp_section(params.get("section")) if params.get("section") else ""
+
+        resolved_entries = []
+        changes = []
+        for item in updates_in:
+            if not isinstance(item, dict):
+                continue
+            stu_q = str(item.get("student") or params.get("student_query") or params.get("admission_no") or "").strip()
+            stu, matches = _ai_resolve_student(
+                active_students,
+                query=stu_q,
+                admission_no=params.get("admission_no"),
+                roll_no=params.get("roll_no"),
+                grade=grade_in,
+                section=sec_in,
+            )
+            if matches:
+                return _no_store_json(_ai_format_student_disambiguation(matches, stu_q))
+            if not stu:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": f"Could not find student '{stu_q}' in your accessible roster. Please provide the exact Admission No. or Class & Section.",
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": ["List students"],
+                })
+
+            stu_g = str(stu.get("grade") or "")
+            stu_s = str(stu.get("section") or "A").upper()
+            scope_err = _verify_student_class_scope(user, stu, stu_g, stu_s)
+            if scope_err:
+                return _no_store_json({"error": scope_err[0].get("error"), "reply": scope_err[0].get("error")}, scope_err[1])
+
+            subj_raw = str(item.get("subject") or params.get("subject") or "").strip()
+            if not subj_raw:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": f"Please specify which subject marks to update for {stu.get('studentName')} in {exam_name}.",
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": [],
+                })
+            scheme = _get_subject_scheme(exam_name, stu_g, stu_s, subj_raw)
+            if not scheme["eligible"]:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": scheme["error"],
+                    "highlights": [],
+                    "columns": [],
+                    "rows": [],
+                    "suggested_followups": [],
+                })
+
+            absent = bool(item.get("absent"))
+            exam_score = item.get("examScore")
+            internal_score = item.get("internalScore")
+            total_score = item.get("score")
+
+            if not absent:
+                if scheme["hasInternals"]:
+                    if exam_score is not None:
+                        try:
+                            ex_v = round(float(exam_score), 1)
+                            in_v = round(float(internal_score or 0.0), 1)
+                        except (TypeError, ValueError):
+                            return _no_store_json({"type": "answer", "reply": "Invalid numeric marks provided.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                        err1 = _validate_mark_range(f"{scheme['subject']} Exam marks", ex_v, scheme["examMax"])
+                        err2 = _validate_mark_range(f"{scheme['subject']} Internal marks", in_v, scheme["internalMax"])
+                        if err1 or err2:
+                            return _no_store_json({"type": "answer", "reply": err1 or err2, "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                        exam_score, internal_score, total_score = ex_v, in_v, round(ex_v + in_v, 1)
+                    elif total_score is not None:
+                        try:
+                            tot_v = round(float(total_score), 1)
+                        except (TypeError, ValueError):
+                            return _no_store_json({"type": "answer", "reply": "Invalid numeric marks provided.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                        err = _validate_mark_range(f"{scheme['subject']} marks", tot_v, scheme["totalMax"])
+                        if err:
+                            return _no_store_json({"type": "answer", "reply": err, "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                        exam_score = round(min(tot_v, scheme["examMax"]), 1)
+                        internal_score = round(min(scheme["internalMax"], max(0.0, tot_v - exam_score)), 1)
+                        total_score = tot_v
+                    else:
+                        return _no_store_json({"type": "answer", "reply": f"Please provide the marks (0–{int(scheme['totalMax'])}) for {scheme['subject']}.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                else:
+                    raw_s = total_score if total_score is not None else exam_score
+                    if raw_s is None:
+                        return _no_store_json({"type": "answer", "reply": f"Please provide the marks (0–{int(scheme['totalMax'])}) for {scheme['subject']}.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                    try:
+                        tot_v = round(float(raw_s), 1)
+                    except (TypeError, ValueError):
+                        return _no_store_json({"type": "answer", "reply": "Invalid numeric marks provided.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                    err = _validate_mark_range(f"{scheme['subject']} marks", tot_v, scheme["totalMax"])
+                    if err:
+                        return _no_store_json({"type": "answer", "reply": err, "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+                    exam_score, internal_score, total_score = tot_v, 0.0, tot_v
+
+            adm = str(stu.get("admissionNo") or "").strip().upper()
+            existing_doc = next(
+                (
+                    d for d in all_exams
+                    if str(d.get("examName") or "").strip().lower() == exam_name.lower()
+                    and d.get("grade") == stu_g
+                    and str(d.get("section") or "A").upper() == stu_s
+                    and str(d.get("subject") or "").strip().lower() == scheme["subject"].lower()
+                ),
+                None,
+            )
+            prev_raw = ((existing_doc or {}).get("marks") or {}).get(adm)
+            _, _, prev_tot, prev_ab = _extract_subject_scores(prev_raw, scheme)
+            before_val = "AB" if prev_ab else (f"{prev_tot}/{int(scheme['totalMax'])}" if prev_tot is not None else "Not entered")
+            after_val = "AB" if absent else f"{total_score}/{int(scheme['totalMax'])}"
+
+            changes.append({
+                "field": f"{stu.get('studentName')} ({adm}) • {exam_name} {scheme['subject']}",
+                "before": before_val,
+                "after": after_val,
+            })
+            resolved_entries.append({
+                "admissionNo": adm,
+                "studentName": str(stu.get("studentName") or ""),
+                "grade": stu_g,
+                "section": stu_s,
+                "examName": exam_name,
+                "subject": scheme["subject"],
+                "examScore": None if absent else exam_score,
+                "internalScore": None if absent else internal_score,
+                "score": None if absent else total_score,
+                "absent": absent,
+            })
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to update {len(resolved_entries)} {exam_name} mark entry/entries:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "update_marks",
+            "summary": f"Update {exam_name} marks ({len(resolved_entries)} entry/entries)",
+            "changes": changes,
+            "payload": {"examName": exam_name, "entries": resolved_entries},
+        })
+
+    # 3. post_notice (Principal Only)
+    if action_type == "post_notice":
+        title = str(params.get("notice_title") or "").strip()
+        desc = str(params.get("notice_description") or "").strip() or title
+        category = str(params.get("notice_category") or "CIRCULAR").strip().upper()
+        if category not in ("CIRCULAR", "HOLIDAY", "EVENT", "URGENT", "EXAM"):
+            category = "CIRCULAR"
+        date_val = _normalize_attendance_date(params.get("notice_date")) or today_ist
+
+        if not title or len(title) < 3:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "Sure! Please tell me the notice title, date, and message. For example: 'Post a holiday notice for 2026-12-25: Christmas Holiday - School will remain closed tomorrow.'",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Post a holiday notice tomorrow: Heavy Rain Holiday"],
+            })
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": "Here is the notice I will publish to the live Website & ERP Notice Board:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "post_notice",
+            "summary": f"Publish {category} notice '{title}' ({date_val})",
+            "changes": [
+                {"field": "Category", "before": "—", "after": category},
+                {"field": "Date", "before": "—", "after": date_val},
+                {"field": "Title", "before": "(New Notice)", "after": title},
+                {"field": "Message", "before": "—", "after": desc},
+            ],
+            "payload": {"category": category, "title": title, "description": desc, "date": date_val},
+        })
+
+    # 4. delete_notice (Principal Only)
+    if action_type == "delete_notice":
+        notices = load_notices()
+        nid = str(params.get("notice_id") or "").strip()
+        ntitle = str(params.get("notice_title") or "").strip().lower()
+        matches = []
+        if nid:
+            matches = [n for n in notices if str(n.get("id") or "") == nid]
+        elif ntitle:
+            matches = [n for n in notices if ntitle in str(n.get("title") or "").lower()]
+
+        if len(matches) != 1:
+            rows = [[str(n.get("id") or ""), str(n.get("date") or ""), str(n.get("category") or ""), str(n.get("title") or "")] for n in notices]
+            return _no_store_json({
+                "type": "answer",
+                "reply": (
+                    "Please specify which notice to delete (by exact title or ID) from the active list below:"
+                    if notices
+                    else "There are no active notices to delete."
+                ),
+                "highlights": [{"label": "Active Notices", "value": str(len(notices))}],
+                "columns": ["ID", "Date", "Category", "Title"],
+                "rows": rows,
+                "suggested_followups": [f"Delete notice {notices[0].get('title')}" if notices else "Live notices"],
+            })
+
+        target = matches[0]
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": "Confirm removing this notice from the Website & ERP Notice Board:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "delete_notice",
+            "summary": f"Delete notice '{target.get('title')}' ({target.get('date')})",
+            "changes": [
+                {"field": "Notice Title", "before": str(target.get("title") or ""), "after": "Removed"},
+                {"field": "Category / Date", "before": f"{target.get('category')} ({target.get('date')})", "after": "Deleted"},
+            ],
+            "payload": {"noticeId": target.get("id"), "title": target.get("title")},
+        })
+
+    # 5. update_vacancies (Principal Only)
+    if action_type == "update_vacancies":
+        cls = _normalize_erp_grade(params.get("grade"))
+        is_iit = bool(params.get("is_iit"))
+        if not cls or cls not in VALID_CLASSES:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "Please specify a valid class (e.g., LKG, UKG, Class 1–Class 10) and the new seat count.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Seat availability", "Update Class 5 seats to 15"],
+            })
+
+        if is_iit:
+            if cls not in ("Class 6", "Class 7", "Class 8", "Class 9"):
+                return _no_store_json({"type": "answer", "reply": "IIT Foundation seats only apply to Class 6 through Class 9.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+            raw_total = params.get("iit_total") if params.get("iit_total") is not None else params.get("seats")
+            try:
+                new_total = int(raw_total)
+                if new_total < 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return _no_store_json({"type": "answer", "reply": f"Please specify a valid non-negative seat capacity for {cls} IIT.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+            settings = load_settings()
+            cur = (settings.get("iit_seats") or {}).get(cls, {"total": 10, "allocated": 0})
+            return _no_store_json({
+                "type": "action_preview",
+                "reply": f"Ready to update {cls} IIT Foundation seat capacity:",
+                "action_id": f"act_{uuid.uuid4().hex[:10]}",
+                "action_type": "update_vacancies",
+                "summary": f"Update {cls} IIT Foundation capacity from {cur.get('total', 10)} to {new_total}",
+                "changes": [
+                    {"field": f"{cls} IIT Capacity", "before": f"{cur.get('total', 10)} total ({cur.get('allocated', 0)} allocated)", "after": f"{new_total} total"},
+                ],
+                "payload": {"track": "IIT", "className": cls, "total": new_total, "allocated": int(cur.get("allocated", 0))},
+            })
+
+        raw_seats = params.get("seats")
+        try:
+            seats_count = int(raw_seats)
+            if seats_count < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _no_store_json({"type": "answer", "reply": f"Please specify a valid non-negative number of seats for {cls}.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+
+        seats_map = load_seats()
+        cur_cfg = seats_map.get(cls, {"availableSeats": 0, "status": "House Full"})
+        req_status = str(params.get("seat_status") or "").strip()
+        if req_status not in ("Admissions Open", "Seats Filling Fast", "House Full"):
+            req_status = "House Full" if seats_count == 0 else ("Seats Filling Fast" if seats_count <= 5 else "Admissions Open")
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to update live website seat count for {cls}:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "update_vacancies",
+            "summary": f"Set {cls} vacancies to {seats_count} ({req_status})",
+            "changes": [
+                {"field": f"{cls} Available Seats", "before": str(cur_cfg.get("availableSeats", 0)), "after": str(seats_count)},
+                {"field": f"{cls} Seat Status", "before": str(cur_cfg.get("status", "House Full")), "after": req_status},
+            ],
+            "payload": {"track": "General", "className": cls, "seats": seats_count, "status": req_status},
+        })
+
+    # 6. toggle_admissions (Principal Only)
+    if action_type == "toggle_admissions":
+        settings = load_settings()
+        cur_open = bool(settings.get("admissions_open", True))
+        target_open = params.get("admissions_open")
+        if target_open is None:
+            target_open = not cur_open
+        else:
+            target_open = bool(target_open)
+        closed_msg = str(params.get("admissions_closed_message") or "").strip() or settings.get("admissions_closed_message") or DEFAULT_ADMISSIONS_CLOSED_MESSAGE
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to {'OPEN' if target_open else 'CLOSE'} the public Online Admissions Portal:",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "toggle_admissions",
+            "summary": f"{'Open' if target_open else 'Close'} school admissions portal",
+            "changes": [
+                {"field": "Online Admissions", "before": "OPEN" if cur_open else "CLOSED", "after": "OPEN" if target_open else "CLOSED"},
+                *([] if target_open else [{"field": "Closed Banner Message", "before": str(settings.get("admissions_closed_message") or ""), "after": closed_msg}]),
+            ],
+            "payload": {"admissions_open": target_open, "admissions_closed_message": closed_msg},
+        })
+
+    # 7. record_fee_payment (Principal Only)
+    if action_type == "record_fee_payment":
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        stu, matches = _ai_resolve_student(
+            all_students,
+            query=params.get("student_query"),
+            admission_no=params.get("admission_no"),
+            roll_no=params.get("roll_no"),
+            grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
+            section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
+        )
+        if matches:
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no")))
+        if not stu:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "Please specify which student is paying the fee (name or Admission No., e.g. 'Record ₹5000 Tuition Fee for VBHS-2601').",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["Class-wise pending fees"],
+            })
+
+        try:
+            amount = round(float(params.get("amount") or 0), 2)
+            if amount <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"Please specify a valid payment amount (> ₹0) for {stu.get('studentName')}.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [],
+            })
+
+        fee_head = str(params.get("fee_head") or "Tuition Fee").strip() or "Tuition Fee"
+        if fee_head == "IIT Fee" and not is_iit_eligible(stu.get("grade"), stu.get("section")):
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"IIT Fee is only applicable for Class 6 to Class 9 Section D ({stu.get('studentName')} is in {stu.get('grade')} - Sec {stu.get('section')}).",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [],
+            })
+
+        payment_mode = str(params.get("payment_mode") or "Cash").strip() or "Cash"
+        pay_date = _normalize_attendance_date(params.get("date")) or today_ist
+        remarks = str(params.get("remarks") or "").strip()
+
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+        adm_tok = _normalize_admission_no_token(stu.get("admissionNo"))
+        existing_fee = next((d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_tok), None)
+        ledger = _build_student_fee_view(stu, existing_fee)
+        new_paid = round(ledger["paidAmount"] + amount, 2)
+        new_due = round(max(0.0, ledger["netFee"] - new_paid), 2)
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to record fee payment for {ledger['studentName']} ({ledger['admissionNo']}):",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "record_fee_payment",
+            "summary": f"Record {_ai_format_inr(amount)} ({fee_head}, {payment_mode}) for {ledger['studentName']} ({ledger['admissionNo']})",
+            "changes": [
+                {"field": "Student", "before": f"{ledger['grade']} - Sec {ledger['section']}", "after": f"{ledger['studentName']} ({ledger['admissionNo']})"},
+                {"field": "Payment", "before": "—", "after": f"{_ai_format_inr(amount)} via {payment_mode} ({fee_head}) on {pay_date}"},
+                {"field": "Total Paid", "before": _ai_format_inr(ledger["paidAmount"]), "after": _ai_format_inr(new_paid)},
+                {"field": "Balance Due", "before": _ai_format_inr(ledger["balanceDue"]), "after": _ai_format_inr(new_due)},
+            ],
+            "payload": {
+                "admissionNo": ledger["admissionNo"],
+                "amount": amount,
+                "feeHead": fee_head,
+                "paymentMode": payment_mode,
+                "date": pay_date,
+                "remarks": remarks,
+            },
+        })
+
+    # 8. update_student_details (Principal Only)
+    if action_type == "update_student_details":
+        all_students = _sort_erp_students(_load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE))
+        stu, matches = _ai_resolve_student(
+            all_students,
+            query=params.get("student_query"),
+            admission_no=params.get("admission_no"),
+            roll_no=params.get("roll_no"),
+            grade=_normalize_erp_grade(params.get("grade")) if params.get("grade") else "",
+            section=_normalize_erp_section(params.get("section")) if params.get("section") else "",
+        )
+        if matches:
+            return _no_store_json(_ai_format_student_disambiguation(matches, params.get("student_query") or params.get("admission_no")))
+        if not stu:
+            return _no_store_json({
+                "type": "answer",
+                "reply": "Please specify the student (name or Admission No.) and the fields to update.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": ["List students"],
+            })
+
+        raw_updates = params.get("student_updates") if isinstance(params.get("student_updates"), dict) else {}
+        allowed_fields = ("studentName", "grade", "section", "rollNo", "gender", "guardianName", "phone", "email", "address", "birthDate", "status")
+        clean_updates = {}
+        changes = []
+        for field in allowed_fields:
+            if field not in raw_updates:
+                continue
+            val = raw_updates.get(field)
+            if val is None or str(val).strip() == "":
+                continue
+            val_str = str(val).strip()
+            if field == "grade":
+                val_str = _normalize_erp_grade(val_str)
+                if not val_str:
+                    return _no_store_json({"type": "answer", "reply": f"Invalid grade: {val}", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+            elif field == "section":
+                val_str = _normalize_erp_section(val_str)
+            elif field == "birthDate":
+                val_str = _normalize_dob(val_str)
+                if not val_str:
+                    return _no_store_json({"type": "answer", "reply": "Invalid birthDate format. Expected YYYY-MM-DD.", "highlights": [], "columns": [], "rows": [], "suggested_followups": []})
+            elif field == "gender":
+                val_str = "Female" if val_str.lower() == "female" else "Male"
+            elif field == "status":
+                val_str = "Inactive" if val_str.lower() == "inactive" else "Active"
+
+            old_val = str(stu.get(field) or "—")
+            if old_val != val_str:
+                clean_updates[field] = val_str
+                changes.append({"field": field, "before": old_val, "after": val_str})
+
+        if not clean_updates:
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"No changed fields detected for {stu.get('studentName')} ({stu.get('admissionNo')}). Please specify what to update (e.g., phone, guardianName, class, section, or status).",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [],
+            })
+
+        return _no_store_json({
+            "type": "action_preview",
+            "reply": f"Ready to update student profile for {stu.get('studentName')} ({stu.get('admissionNo')}):",
+            "action_id": f"act_{uuid.uuid4().hex[:10]}",
+            "action_type": "update_student_details",
+            "summary": f"Update {len(clean_updates)} field(s) for {stu.get('studentName')} ({stu.get('admissionNo')})",
+            "changes": changes,
+            "payload": {"admissionNo": stu.get("admissionNo"), "updates": clean_updates},
+        })
+
+    return _no_store_json({
+        "type": "answer",
+        "reply": "That action is not supported through the AI Assistant. Please use the dedicated ERP screen for this change.",
+        "highlights": [],
+        "columns": [],
+        "rows": [],
+        "suggested_followups": [],
+    })
+
+
+@app.route("/api/erp/ai-assistant", methods=["POST"])
+def erp_ai_assistant_route():
+    user = verify_erp_token()
+    if not user:
+        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return _no_store_json({"error": "Forbidden. AI Assistant is restricted to Principal and Class Teachers."}, 403)
+
+    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
+        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
+
+    _ensure_erp_seeded()
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message") or "").strip()
+    history = data.get("history") if isinstance(data.get("history"), list) else []
+
+    if not message:
+        return _no_store_json({"error": "Message is required."}, 400)
+
+    today_ist = _ist_today_str()
+    settings = load_settings()
+    api_key = _resolve_gemini_api_key(settings)
+
+    plan = None
+    if api_key:
+        try:
+            sys_prompt = _ai_build_system_instruction(user, today_ist)
+            raw_ai_text, _ = _call_erp_ai_gemini(api_key, sys_prompt, history, message)
+            parsed = _ai_extract_json_object(raw_ai_text)
+            if isinstance(parsed, dict) and parsed.get("intent"):
+                plan = parsed
+        except Exception as e:
+            print(f"ERP AI Gemini fallback triggered: {_sanitize_error_reason(e, api_key)}")
+
+    if plan is None:
+        plan = _ai_fallback_plan(message, user, today_ist)
+
+    # Strict RBAC validation (runs regardless of Gemini output)
+    rbac_err = _ai_check_teacher_rbac(user, plan, message)
+    if rbac_err:
+        return _no_store_json({"error": rbac_err[0], "reply": rbac_err[0], "type": "forbidden"}, rbac_err[1])
+
+    intent = str(plan.get("intent") or "read").strip().lower()
+    if intent == "chat":
+        return _no_store_json({
+            "type": "answer",
+            "reply": str(plan.get("reply") or "Hello! How can I assist you with school ERP data today?"),
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": (
+                plan.get("suggested_followups")
+                if isinstance(plan.get("suggested_followups"), list) and plan.get("suggested_followups")
+                else (
+                    ["Today's attendance", "Class-wise pending fees", "Post a holiday notice", "Close admissions"]
+                    if role == "principal"
+                    else ["Mark my section present today", "Students below 75% in my class"]
+                )
+            ),
+        })
+
+    if intent == "write":
+        return _ai_prepare_write_preview(user, plan, message)
+
+    return _no_store_json(_ai_handle_read_query(user, plan, message))
+
+
+@app.route("/api/erp/ai-assistant/confirm", methods=["POST"])
+def erp_ai_assistant_confirm_route():
+    user = verify_erp_token()
+    if not user:
+        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return _no_store_json({"error": "Forbidden. AI Assistant is restricted to Principal and Class Teachers."}, 403)
+
+    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
+        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
+
+    _ensure_erp_seeded()
+    data = request.get_json(silent=True) or {}
+    action_type = str(data.get("action_type") or "").strip().lower()
+    payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+    action_id = str(data.get("action_id") or "").strip()
+
+    if not action_type:
+        return _no_store_json({"error": "action_type is required."}, 400)
+
+    # Re-verify Principal vs Teacher permissions strictly on server
+    if role == "teacher" and action_type not in _AI_TEACHER_ALLOWED_WRITE_ACTIONS:
+        return _no_store_json({
+            "error": f"Forbidden. Only the Principal can execute '{action_type}'.",
+        }, 403)
+
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+    # 1. Execute mark_attendance
+    if action_type == "mark_attendance":
+        day_type = str(payload.get("dayType") or "working").strip().lower()
+        if day_type not in ("working", "holiday"):
+            return _no_store_json({"error": "Invalid dayType."}, 400)
+        date_str = _normalize_attendance_date(payload.get("date"))
+        if not date_str:
+            return _no_store_json({"error": "Valid date (YYYY-MM-DD) is required."}, 400)
+
+        apply_all = bool(payload.get("applyAllClasses"))
+        if apply_all and role != "principal":
+            return _no_store_json({"error": "Only Principal can apply a holiday to all classes."}, 403)
+
+        grade, section, access_err = _resolve_grade_section_for_user(
+            user, payload.get("grade"), payload.get("section"), default_grade="", default_section="A"
+        )
+        if access_err:
+            return _no_store_json(access_err[0], access_err[1])
+        if not apply_all and (not grade or not section):
+            return _no_store_json({"error": "Valid grade and section are required."}, 400)
+
+        try:
+            existing_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+        except RuntimeError as e:
+            return _no_store_json({"error": str(e)}, 500)
+
+        if day_type == "holiday":
+            holiday_reason = str(payload.get("holidayReason") or "").strip() or "School Holiday"
+            target_pairs = {(grade, section)}
+            if apply_all:
+                all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+                for stu in all_students:
+                    sg = _normalize_erp_grade(stu.get("grade"))
+                    ss = _normalize_erp_section(stu.get("section"))
+                    if sg and ss:
+                        target_pairs.add((sg, ss))
+            elif role == "teacher":
+                existing_day = _resolve_date_day_status(existing_attendance, grade, section, date_str)
+                if existing_day["alreadyMarked"]:
+                    return _no_store_json({"error": "Attendance for this date is already submitted and locked. Only the Principal can modify it."}, 403)
+
+            docs_to_save = {}
+            for g_item, s_item in target_pairs:
+                doc_id = _attendance_doc_id(date_str, g_item, s_item)
+                docs_to_save[doc_id] = {
+                    "id": doc_id,
+                    "grade": g_item,
+                    "section": s_item,
+                    "date": date_str,
+                    "dayType": "holiday",
+                    "holidayReason": holiday_reason,
+                    "records": {},
+                    "markedBy": user.get("username", ""),
+                    "markedByName": user.get("name", user.get("username", "")),
+                    "updatedAt": now_iso,
+                }
+            _batch_save_erp_docs("erp_attendance", ERP_ATTENDANCE_TMP_FILE, docs_to_save)
+            _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{date_str}")
+            _log_audit_event(
+                "HOLIDAY_SAVE",
+                user,
+                target=f"{grade} - Sec {section} ({date_str})" if not apply_all else f"ALL ({date_str})",
+                details={"holidayReason": holiday_reason, "classesUpdated": len(docs_to_save), "actionId": action_id},
+                source="ai_assistant",
+            )
+            return _no_store_json({
+                "ok": True,
+                "message": f"Holiday ({holiday_reason}) saved for {date_str} ({len(docs_to_save)} section(s) updated).",
+                "refresh_targets": ["attendance"],
+            })
+
+        existing_day = _resolve_date_day_status(existing_attendance, grade, section, date_str)
+        if role == "teacher" and existing_day["alreadyMarked"]:
+            return _no_store_json({"error": "Attendance for this date is already submitted and locked. Only the Principal can modify it."}, 403)
+
+        raw_records = payload.get("records")
+        if not isinstance(raw_records, dict) or not raw_records:
+            return _no_store_json({"error": "records map is required."}, 400)
+
+        all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        students_by_adm = {_normalize_adm(s.get("admissionNo")): s for s in all_students if s.get("admissionNo")}
+        normalized_records = {}
+        absent_objs = []
+        for adm_key, raw_st in raw_records.items():
+            adm_no = _normalize_adm(adm_key)
+            if raw_st not in ("Present", "Absent"):
+                return _no_store_json({"error": f"Invalid status '{raw_st}'."}, 400)
+            stu = students_by_adm.get(adm_no)
+            if not stu:
+                return _no_store_json({"error": f"Student {adm_no} not found."}, 404)
+            scope_err = _verify_student_class_scope(user, stu, grade, section)
+            if scope_err:
+                return _no_store_json(scope_err[0], scope_err[1])
+            canon_adm = str(stu.get("admissionNo") or adm_no).strip().upper()
+            normalized_records[canon_adm] = raw_st
+            if raw_st == "Absent":
+                absent_objs.append(stu)
+
+        doc_id = _attendance_doc_id(date_str, grade, section)
+        attendance_doc = {
+            "id": doc_id,
+            "grade": grade,
+            "section": section,
+            "date": date_str,
+            "dayType": "working",
+            "holidayReason": "",
+            "records": normalized_records,
+            "markedBy": user.get("username", ""),
+            "markedByName": user.get("name", user.get("username", "")),
+            "updatedAt": now_iso,
+        }
+        _save_erp_doc("erp_attendance", ERP_ATTENDANCE_TMP_FILE, doc_id, attendance_doc)
+        _clear_erp_draft(user.get("username"), "attendance", f"{grade}__{section}__{date_str}")
+
+        present_cnt = sum(1 for v in normalized_records.values() if v == "Present")
+        absent_cnt = sum(1 for v in normalized_records.values() if v == "Absent")
+        _log_audit_event(
+            "ATTENDANCE_SAVE",
+            user,
+            target=f"{grade} - Sec {section} ({date_str})",
+            details={"total": len(normalized_records), "present": present_cnt, "absent": absent_cnt, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Saved attendance for {grade} - Sec {section} ({date_str}): {present_cnt} Present, {absent_cnt} Absent.",
+            "refresh_targets": ["attendance"],
+            "whatsapp_alerts": _ai_build_whatsapp_alerts(absent_objs, grade, section, date_str),
+        })
+
+    # 2. Execute update_marks
+    if action_type == "update_marks":
+        entries = payload.get("entries")
+        if not isinstance(entries, list) or not entries:
+            return _no_store_json({"error": "entries list is required."}, 400)
+
+        all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        all_exams = _load_erp_collection("erp_exams", ERP_EXAMS_TMP_FILE)
+        docs_index = {
+            (
+                str(d.get("examName") or "").strip().lower(),
+                d.get("grade"),
+                str(d.get("section") or "A").upper(),
+                str(d.get("subject") or "").strip().lower(),
+            ): d
+            for d in all_exams
+        }
+        docs_to_save = {}
+        updated_count = 0
+
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            exam_name = _canonical_exam_name(item.get("examName") or payload.get("examName"))
+            adm_input = str(item.get("admissionNo") or "").strip()
+            raw_subj = str(item.get("subject") or "").strip()
+            if not exam_name or not adm_input or not raw_subj:
+                return _no_store_json({"error": "Each marks entry requires examName, admissionNo, and subject."}, 400)
+
+            stu = _find_student_by_admission_no(all_students, adm_input)
+            if not stu:
+                return _no_store_json({"error": f"Student {adm_input} not found."}, 404)
+            stu_g = str(stu.get("grade") or "")
+            stu_s = str(stu.get("section") or "A").upper()
+            scope_err = _verify_student_class_scope(user, stu, stu_g, stu_s)
+            if scope_err:
+                return _no_store_json(scope_err[0], scope_err[1])
+
+            scheme = _get_subject_scheme(exam_name, stu_g, stu_s, raw_subj)
+            if not scheme["eligible"]:
+                return _no_store_json({"error": scheme["error"]}, 400)
+
+            absent = bool(item.get("absent"))
+            if absent:
+                mark_entry = {"examScore": None, "internalScore": None, "score": None, "absent": True}
+            elif scheme["hasInternals"]:
+                try:
+                    ex_v = round(float(item.get("examScore") if item.get("examScore") is not None else 0.0), 1)
+                    in_v = round(float(item.get("internalScore") if item.get("internalScore") is not None else 0.0), 1)
+                except (TypeError, ValueError):
+                    return _no_store_json({"error": "Invalid exam/internal marks."}, 400)
+                err1 = _validate_mark_range(f"{scheme['subject']} Exam marks", ex_v, scheme["examMax"])
+                err2 = _validate_mark_range(f"{scheme['subject']} Internal marks", in_v, scheme["internalMax"])
+                if err1 or err2:
+                    return _no_store_json({"error": err1 or err2}, 400)
+                mark_entry = {"examScore": ex_v, "internalScore": in_v, "score": round(ex_v + in_v, 1), "absent": False}
+            else:
+                raw_s = item.get("score") if item.get("score") is not None else item.get("examScore")
+                try:
+                    tot_v = round(float(raw_s), 1)
+                except (TypeError, ValueError):
+                    return _no_store_json({"error": "Invalid score."}, 400)
+                err = _validate_mark_range(f"{scheme['subject']} marks", tot_v, scheme["totalMax"])
+                if err:
+                    return _no_store_json({"error": err}, 400)
+                mark_entry = {"examScore": tot_v, "internalScore": 0.0, "score": tot_v, "absent": False}
+
+            key = (exam_name.lower(), stu_g, stu_s, scheme["subject"].lower())
+            existing_doc = docs_to_save.get(_exam_doc_id(exam_name, stu_g, stu_s, scheme["subject"])) or docs_index.get(key)
+            doc_id = (existing_doc or {}).get("id") or _exam_doc_id(exam_name, stu_g, stu_s, scheme["subject"])
+            marks_map = dict((existing_doc or {}).get("marks") or {})
+            canon_adm = str(stu.get("admissionNo") or adm_input).strip().upper()
+            marks_map[canon_adm] = mark_entry
+            exam_doc = {
+                "id": doc_id,
+                "examName": exam_name,
+                "grade": stu_g,
+                "section": stu_s,
+                "subject": scheme["subject"],
+                "examMax": scheme["examMax"],
+                "internalMax": scheme["internalMax"],
+                "maxMarks": scheme["totalMax"],
+                "hasInternals": scheme["hasInternals"],
+                "marks": marks_map,
+                "enteredBy": user.get("username", ""),
+                "enteredByName": user.get("name", user.get("username", "")),
+                "updatedAt": now_iso,
+            }
+            docs_to_save[doc_id] = exam_doc
+            docs_index[key] = exam_doc
+            updated_count += 1
+
+        if not docs_to_save:
+            return _no_store_json({"error": "No valid marks entries provided."}, 400)
+
+        _batch_save_erp_docs("erp_exams", ERP_EXAMS_TMP_FILE, docs_to_save)
+        _log_audit_event(
+            "MARKS_SAVE",
+            user,
+            target=f"AI Marks Update ({updated_count} entry/entries)",
+            details={"updatedCount": updated_count, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Updated {updated_count} exam mark entry/entries successfully.",
+            "refresh_targets": ["marks"],
+        })
+
+    # 3. Execute post_notice (Principal Only)
+    if action_type == "post_notice":
+        title = str(payload.get("title") or "").strip()
+        description = str(payload.get("description") or "").strip() or title
+        category = str(payload.get("category") or "CIRCULAR").strip().upper() or "CIRCULAR"
+        date_val = _normalize_attendance_date(payload.get("date")) or _ist_today_str()
+        if not title or not description:
+            return _no_store_json({"error": "Notice title and description are required."}, 400)
+
+        new_notice = {
+            "id": f"not_{uuid.uuid4().hex[:8]}",
+            "category": category,
+            "title": title,
+            "description": description,
+            "content": description,
+            "date": date_val,
+            "createdAt": now_iso,
+        }
+        saved = add_notice_record(new_notice)
+        _log_audit_event(
+            "NOTICE_CREATE",
+            user,
+            target=str((saved or {}).get("id") or new_notice["id"]),
+            details={"category": category, "title": title, "date": date_val, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Notice '{title}' published to the live Website & ERP Notice Board.",
+            "refresh_targets": ["notices"],
+        })
+
+    # 4. Execute delete_notice (Principal Only)
+    if action_type == "delete_notice":
+        notice_id = str(payload.get("noticeId") or "").strip()
+        if not notice_id:
+            return _no_store_json({"error": "noticeId is required."}, 400)
+        if not delete_notice_record(notice_id):
+            return _no_store_json({"error": "Notice not found."}, 404)
+        _log_audit_event(
+            "NOTICE_DELETE",
+            user,
+            target=notice_id,
+            details={"title": payload.get("title", ""), "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Deleted notice '{payload.get('title') or notice_id}'.",
+            "refresh_targets": ["notices"],
+        })
+
+    # 5. Execute update_vacancies (Principal Only)
+    if action_type == "update_vacancies":
+        track = str(payload.get("track") or "General").strip()
+        class_name = _normalize_erp_grade(payload.get("className"))
+        if not class_name or class_name not in VALID_CLASSES:
+            return _no_store_json({"error": f"Invalid class name: {payload.get('className')}"}, 400)
+
+        if track.upper() == "IIT":
+            try:
+                total_iit = int(payload.get("total"))
+                if total_iit < 0:
+                    raise ValueError
+                allocated_iit = (
+                    max(0, int(payload["allocated"]))
+                    if ("allocated" in payload and payload.get("allocated") is not None)
+                    else None
+                )
+            except (TypeError, ValueError):
+                return _no_store_json({"error": "Invalid IIT seat total or allocated count."}, 400)
+            with file_lock:
+                settings = load_settings()
+                iit_map = settings.setdefault("iit_seats", {})
+                cur_iit = iit_map.setdefault(class_name, {"total": 10, "allocated": 0})
+                cur_iit["total"] = total_iit
+                if allocated_iit is not None:
+                    cur_iit["allocated"] = allocated_iit
+                save_settings(settings)
+            _log_audit_event(
+                "IIT_SEAT_COUNT_UPDATE",
+                user,
+                target=class_name,
+                details={"total": total_iit, "allocated": cur_iit["allocated"], "actionId": action_id},
+                source="ai_assistant",
+            )
+            return _no_store_json({
+                "ok": True,
+                "message": f"Updated {class_name} IIT Foundation seat capacity to {total_iit}.",
+                "refresh_targets": ["seats"],
+            })
+
+        try:
+            seats_count = int(payload.get("seats"))
+            if seats_count < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _no_store_json({"error": "Seats must be a non-negative integer."}, 400)
+
+        status = str(payload.get("status") or "").strip()
+        if status not in ("Admissions Open", "Seats Filling Fast", "House Full"):
+            status = "House Full" if seats_count == 0 else ("Seats Filling Fast" if seats_count <= 5 else "Admissions Open")
+
+        seats_map = load_seats()
+        seats_map[class_name] = {"availableSeats": seats_count, "status": status}
+        save_seats(seats_map)
+        _log_audit_event(
+            "SEAT_COUNT_UPDATE",
+            user,
+            target=class_name,
+            details={"availableSeats": seats_count, "status": status, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Updated {class_name} available seats to {seats_count} ({status}).",
+            "refresh_targets": ["seats"],
+        })
+
+    # 6. Execute toggle_admissions (Principal Only)
+    if action_type == "toggle_admissions":
+        if "admissions_open" not in payload:
+            return _no_store_json({"error": "admissions_open boolean is required."}, 400)
+        admissions_open = bool(payload.get("admissions_open"))
+        with file_lock:
+            settings = load_settings()
+            settings["admissions_open"] = admissions_open
+            if "admissions_closed_message" in payload and str(payload.get("admissions_closed_message") or "").strip():
+                settings["admissions_closed_message"] = str(payload["admissions_closed_message"]).strip()
+            save_settings(settings)
+
+        _log_audit_event(
+            "APP_SETTINGS_UPDATE",
+            user,
+            target="settings",
+            details={"admissions_open": admissions_open, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Online Admissions are now {'OPEN' if admissions_open else 'CLOSED'} on the school website.",
+            "refresh_targets": ["seats", "settings"],
+        })
+
+    # 7. Execute record_fee_payment (Principal Only)
+    if action_type == "record_fee_payment":
+        adm_input = str(payload.get("admissionNo") or "").strip()
+        if not adm_input:
+            return _no_store_json({"error": "admissionNo is required."}, 400)
+        try:
+            amount = round(float(payload.get("amount") or 0), 2)
+            if amount <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return _no_store_json({"error": "Payment amount must be greater than 0."}, 400)
+
+        pay_date = _normalize_attendance_date(payload.get("date"))
+        if not pay_date:
+            return _no_store_json({"error": "Valid payment date (YYYY-MM-DD) is required."}, 400)
+
+        fee_head = str(payload.get("feeHead") or "Tuition Fee").strip() or "Tuition Fee"
+        payment_mode = str(payload.get("paymentMode") or "Cash").strip() or "Cash"
+        remarks = str(payload.get("remarks") or "").strip()
+
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        fee_docs = _load_erp_collection("erp_fees", ERP_FEES_TMP_FILE)
+        student = _find_student_by_admission_no(students, adm_input)
+        if not student:
+            return _no_store_json({"error": "Student record not found."}, 404)
+
+        stu_is_iit = is_iit_eligible(student.get("grade"), student.get("section"))
+        if fee_head == "IIT Fee" and not stu_is_iit:
+            return _no_store_json({"error": "IIT Fee is only applicable for Class 6 to Class 9 Section D."}, 400)
+
+        adm_no = str(student.get("admissionNo") or "").strip().upper()
+        adm_tok = _normalize_admission_no_token(adm_no)
+        existing = dict(next((d for d in fee_docs if _normalize_admission_no_token(d.get("admissionNo") or d.get("id")) == adm_tok), {}))
+        receipt_no = _generate_receipt_no(fee_docs)
+        payment = {
+            "receiptNo": receipt_no,
+            "date": pay_date,
+            "amount": amount,
+            "feeHead": fee_head,
+            "paymentMode": payment_mode,
+            "remarks": remarks,
+            "recordedBy": user.get("username", ""),
+            "recordedAt": now_iso,
+        }
+        payments = list(existing.get("payments") or [])
+        payments.insert(0, payment)
+        doc_id = _safe_student_doc_id(adm_no)
+        doc = {
+            "id": doc_id,
+            "admissionNo": adm_no,
+            "studentName": str(student.get("studentName") or ""),
+            "grade": str(student.get("grade") or ""),
+            "section": str(student.get("section") or "A"),
+            "totalFee": float(existing.get("totalFee") or 0),
+            "iitFee": round(max(0.0, float(existing.get("iitFee") or 0)), 2) if stu_is_iit else 0.0,
+            "concession": float(existing.get("concession") or 0),
+            "payments": payments,
+            "updatedAt": now_iso,
+        }
+        saved_doc = _save_erp_doc("erp_fees", ERP_FEES_TMP_FILE, doc_id, doc)
+        ledger = _build_student_fee_view(student, saved_doc)
+        _log_audit_event(
+            "FEE_COLLECT",
+            user,
+            target=adm_no,
+            details={"receiptNo": receipt_no, "amount": amount, "feeHead": fee_head, "paymentMode": payment_mode, "date": pay_date, "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Recorded {_ai_format_inr(amount)} fee payment for {ledger['studentName']} (Receipt {receipt_no}).",
+            "refresh_targets": ["fees"],
+            "receipt": payment,
+        })
+
+    # 8. Execute update_student_details (Principal Only)
+    if action_type == "update_student_details":
+        adm_input = str(payload.get("admissionNo") or "").strip()
+        updates = payload.get("updates") if isinstance(payload.get("updates"), dict) else {}
+        if not adm_input or not updates:
+            return _no_store_json({"error": "admissionNo and updates dictionary are required."}, 400)
+
+        students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+        existing = _find_student_by_admission_no(students, adm_input)
+        if not existing:
+            return _no_store_json({"error": "Student not found."}, 404)
+
+        updated = dict(existing)
+        if "studentName" in updates and str(updates["studentName"]).strip():
+            updated["studentName"] = str(updates["studentName"]).strip()
+        if "grade" in updates:
+            ng = _normalize_erp_grade(updates["grade"])
+            if not ng:
+                return _no_store_json({"error": f"Invalid grade: {updates['grade']}"}, 400)
+            updated["grade"] = ng
+        if "section" in updates:
+            updated["section"] = _normalize_erp_section(updates["section"])
+        if "rollNo" in updates:
+            updated["rollNo"] = str(updates["rollNo"] or "").strip()
+        if "gender" in updates:
+            updated["gender"] = "Female" if str(updates["gender"]).strip().lower() == "female" else "Male"
+        if "guardianName" in updates:
+            updated["guardianName"] = str(updates["guardianName"] or "").strip()
+        if "phone" in updates:
+            updated["phone"] = str(updates["phone"] or "").strip()
+        if "email" in updates:
+            updated["email"] = str(updates["email"] or "").strip()
+        if "address" in updates:
+            updated["address"] = str(updates["address"] or "").strip()
+        if "status" in updates:
+            updated["status"] = "Inactive" if str(updates["status"]).strip().lower() == "inactive" else "Active"
+        if "birthDate" in updates:
+            nd = _normalize_dob(updates["birthDate"])
+            if not nd:
+                return _no_store_json({"error": "Invalid birthDate format. Expected YYYY-MM-DD."}, 400)
+            updated["birthDate"] = nd
+
+        updated["stream"] = "IIT" if is_iit_eligible(updated.get("grade"), updated.get("section")) else ""
+        doc_id = str(existing.get("id") or _safe_student_doc_id(existing["admissionNo"]))
+        updated["id"] = doc_id
+        updated["updatedAt"] = now_iso
+        _save_erp_doc("erp_students", ERP_STUDENTS_TMP_FILE, doc_id, updated)
+        _log_audit_event(
+            "STUDENT_UPDATE",
+            user,
+            target=existing["admissionNo"],
+            details={"updatedFields": list(updates.keys()), "actionId": action_id},
+            source="ai_assistant",
+        )
+        return _no_store_json({
+            "ok": True,
+            "message": f"Updated profile for {updated.get('studentName')} ({existing['admissionNo']}).",
+            "refresh_targets": ["students"],
+        })
+
+    return _no_store_json({"error": f"Unsupported action_type: {action_type}"}, 400)
 
 
 @app.route("/download-apk", methods=["GET"])

@@ -956,5 +956,269 @@ class TestBackend(unittest.TestCase):
             app_module.ADMIN_PASSWORD = orig_pw
             app_module._erp_seeded_done = orig_seeded
 
+    def test_erp_ai_assistant_rbac_and_confirm(self):
+        import app as app_module
+
+        orig_pw = app_module.ADMIN_PASSWORD
+        orig_seeded = app_module._erp_seeded_done
+        orig_gemini_fn = app_module._call_erp_ai_gemini
+        orig_gemini_env = os.environ.get("GEMINI_API_KEY")
+        app_module.ADMIN_PASSWORD = "Admin@VBHS2026"
+        app_module._erp_seeded_done = False
+        os.environ["GEMINI_API_KEY"] = "test-dummy-gemini-key"
+
+        settings_backup = None
+        if os.path.exists(app_module.SETTINGS_FILE):
+            with open(app_module.SETTINGS_FILE, "r", encoding="utf-8") as f:
+                settings_backup = f.read()
+
+        notices_path = os.path.join(app_module.BASE_DIR, "notices.json")
+        notices_backup = None
+        if os.path.exists(notices_path):
+            with open(notices_path, "r", encoding="utf-8") as f:
+                notices_backup = f.read()
+
+        try:
+            # 1. Unauthenticated rejected with 401
+            unauth_a = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Today's attendance"}),
+                content_type="application/json",
+            )
+            self.assertEqual(unauth_a.status_code, 401)
+            unauth_b = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({"action_type": "toggle_admissions", "payload": {"admissions_open": False}}),
+                content_type="application/json",
+            )
+            self.assertEqual(unauth_b.status_code, 401)
+
+            # 2. Principal login + seed students + create scoped teacher
+            p_login = self.app.post(
+                "/api/erp/login",
+                data=json.dumps({"loginType": "staff", "username": "principal", "password": "Admin@VBHS2026"}),
+                content_type="application/json",
+            )
+            self.assertEqual(p_login.status_code, 200)
+            p_token = json.loads(p_login.data)["token"]
+
+            self.app.post(
+                "/api/erp/students",
+                data=json.dumps({
+                    "admissionNo": "VBHS-AI-01",
+                    "rollNo": "01",
+                    "studentName": "Aarav Reddy",
+                    "grade": "Class 9",
+                    "section": "A",
+                    "birthDate": "2012-05-10",
+                    "guardianName": "Suresh Reddy",
+                    "phone": "9876543210",
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.app.post(
+                "/api/erp/students",
+                data=json.dumps({
+                    "admissionNo": "VBHS-AI-02",
+                    "rollNo": "01",
+                    "studentName": "Meera Sharma",
+                    "grade": "Class 8",
+                    "section": "B",
+                    "birthDate": "2013-07-12",
+                    "guardianName": "Kiran Sharma",
+                    "phone": "9876500000",
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+
+            self.app.post(
+                "/api/erp/teachers",
+                data=json.dumps({
+                    "username": "teacher.9a",
+                    "password": "Pass@9A",
+                    "name": "Lakshmi Teacher",
+                    "assignedGrade": "Class 9",
+                    "assignedSection": "A",
+                    "status": "Active",
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+
+            t_login = self.app.post(
+                "/api/erp/login",
+                data=json.dumps({"loginType": "staff", "username": "teacher.9a", "password": "Pass@9A"}),
+                content_type="application/json",
+            )
+            self.assertEqual(t_login.status_code, 200)
+            t_token = json.loads(t_login.data)["token"]
+
+            s_login = self.app.post(
+                "/api/erp/login",
+                data=json.dumps({"loginType": "parent", "admissionNo": "VBHS-AI-01", "birthDate": "2012-05-10"}),
+                content_type="application/json",
+            )
+            self.assertEqual(s_login.status_code, 200)
+            s_token = json.loads(s_login.data)["token"]
+
+            # 3. Parent rejected with 403 on both endpoints
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Today's attendance"}),
+                    headers={"X-ERP-Token": s_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({"action_type": "mark_attendance", "payload": {}}),
+                    headers={"X-ERP-Token": s_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+
+            # 4. Simulate malformed Gemini output -> clean deterministic fallback
+            app_module._call_erp_ai_gemini = lambda *args, **kwargs: ("NOT_JSON {{{", "gemini-3.5-flash-lite")
+
+            # Teacher allowed own section attendance query
+            t_read = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Today's attendance"}),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(t_read.status_code, 200)
+            t_read_data = json.loads(t_read.data)
+            self.assertEqual(t_read_data["type"], "answer")
+            self.assertEqual(len(t_read_data["rows"]), 1)
+            self.assertEqual(t_read_data["rows"][0][1], "VBHS-AI-01")
+
+            # Teacher rejected (403) for another class, fees modification, notices, admissions, teacher accounts
+            for forbidden_msg in (
+                "Show Class 8 attendance",
+                "Close admissions",
+                "Post a holiday notice tomorrow: Rain Holiday",
+                "Collect 5000 fee for VBHS-AI-01",
+                "Change teacher password for teacher.9a",
+            ):
+                resp = self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": forbidden_msg}),
+                    headers={"X-ERP-Token": t_token},
+                    content_type="application/json",
+                )
+                self.assertEqual(resp.status_code, 403, f"Expected 403 for teacher prompt: {forbidden_msg}")
+
+            # Teacher rejected (403) on /confirm for Principal-only or out-of-scope actions
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({"action_type": "toggle_admissions", "payload": {"admissions_open": False}}),
+                    headers={"X-ERP-Token": t_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    data=json.dumps({
+                        "action_type": "mark_attendance",
+                        "payload": {
+                            "dayType": "working",
+                            "grade": "Class 8",
+                            "section": "B",
+                            "date": "2026-12-24",
+                            "records": {"VBHS-AI-02": "Present"},
+                        },
+                    }),
+                    headers={"X-ERP-Token": t_token},
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+
+            # Teacher allowed own section mark_attendance preview -> confirm -> then locked on 2nd attempt
+            t_prev = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Mark my section present today"}),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(t_prev.status_code, 200)
+            prev_json = json.loads(t_prev.data)
+            self.assertEqual(prev_json["type"], "action_preview")
+            self.assertEqual(prev_json["action_type"], "mark_attendance")
+
+            t_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": prev_json["action_id"],
+                    "action_type": prev_json["action_type"],
+                    "payload": prev_json["payload"],
+                }),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(t_conf.status_code, 200)
+            conf_json = json.loads(t_conf.data)
+            self.assertTrue(conf_json["ok"])
+            self.assertIn("attendance", conf_json["refresh_targets"])
+
+            # 5. Principal preview -> verify not written yet -> confirm -> verify written & audit logged
+            p_prev = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Close admissions"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(p_prev.status_code, 200)
+            p_prev_json = json.loads(p_prev.data)
+            self.assertEqual(p_prev_json["type"], "action_preview")
+            self.assertTrue(app_module.load_settings().get("admissions_open", True))
+
+            p_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": p_prev_json["action_id"],
+                    "action_type": p_prev_json["action_type"],
+                    "payload": p_prev_json["payload"],
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(p_conf.status_code, 200)
+            self.assertFalse(app_module.load_settings().get("admissions_open", True))
+
+            audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
+            self.assertTrue(os.path.exists(audit_path))
+            with open(audit_path, "r", encoding="utf-8") as f:
+                lines = [json.loads(line) for line in f if line.strip()]
+            self.assertTrue(any(item.get("source") == "ai_assistant" for item in lines))
+        finally:
+            app_module._call_erp_ai_gemini = orig_gemini_fn
+            app_module.ADMIN_PASSWORD = orig_pw
+            app_module._erp_seeded_done = orig_seeded
+            if orig_gemini_env is None:
+                os.environ.pop("GEMINI_API_KEY", None)
+            else:
+                os.environ["GEMINI_API_KEY"] = orig_gemini_env
+            if settings_backup is not None:
+                with open(app_module.SETTINGS_FILE, "w", encoding="utf-8") as f:
+                    f.write(settings_backup)
+            elif os.path.exists(app_module.SETTINGS_FILE):
+                os.remove(app_module.SETTINGS_FILE)
+            if notices_backup is not None:
+                with open(notices_path, "w", encoding="utf-8") as f:
+                    f.write(notices_backup)
+            elif os.path.exists(notices_path):
+                os.remove(notices_path)
+
 if __name__ == "__main__":
     unittest.main()
