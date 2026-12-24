@@ -698,7 +698,7 @@ export default function ErpStudents() {
                 <div className="text-xs text-slate-600 grid grid-cols-2 gap-2 pt-2 border-t border-slate-100">
                   <div>
                     <span className="text-slate-400 block">DOB</span>
-                    <span className="font-medium text-slate-800">{stu.birthDate}</span>
+                    <span className="font-medium text-slate-800">{stu.birthDate || "—"}</span>
                   </div>
                   <div>
                     <span className="text-slate-400 block">Guardian</span>
@@ -769,8 +769,8 @@ export default function ErpStudents() {
               onSubmit={(e) => {
                 e.preventDefault();
                 setModalError("");
-                if (!formData.studentName?.trim() || !formData.birthDate?.trim() || !formData.grade) {
-                  setModalError("Student Name, Date of Birth, and Grade are required.");
+                if (!formData.studentName?.trim() || (!editingAdmNo && !formData.birthDate?.trim()) || !formData.grade) {
+                  setModalError(editingAdmNo ? "Student Name and Grade are required." : "Student Name, Date of Birth, and Grade are required.");
                   return;
                 }
                 setConfirmAction({ type: "saveStudent" });
@@ -799,11 +799,11 @@ export default function ErpStudents() {
 
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">
-                    Date of Birth * (for Student Login)
+                    Date of Birth {editingAdmNo ? "" : "* "}(for Student Login)
                   </label>
                   <input
                     type="date"
-                    required
+                    required={!editingAdmNo}
                     value={formData.birthDate || ""}
                     onChange={(e) => setFormData({ ...formData, birthDate: e.target.value })}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 outline-none"

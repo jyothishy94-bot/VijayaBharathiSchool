@@ -1508,6 +1508,113 @@ class TestBackend(unittest.TestCase):
             self.assertIn("Class 10", miss_none["reply"])
             self.assertIn("Sections A, C, D", miss_none["reply"])
 
+            # Clearing optional field via follow-up pronoun + keeping empty, then re-updating later
+            upd_stu = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Update phone for VBHS-2601 to 9876543210"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(upd_stu["type"], "action_preview")
+            self.assertEqual(upd_stu["payload"]["updates"]["phone"], "9876543210")
+
+            clr_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({
+                        "message": "Remove that number and keep empty",
+                        "history": [
+                            {"role": "user", "text": "Update phone for VBHS-2601"},
+                            {"role": "assistant", "text": "What new value would you like to set for K. Babu Rao (VBHS-2601)? Current phone: 5712678902, Class: Class 10 - Sec A."},
+                        ],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(clr_prev["type"], "action_preview")
+            self.assertEqual(clr_prev["action_type"], "update_student")
+            self.assertEqual(clr_prev["payload"]["admissionNo"], "VBHS-2601")
+            self.assertIn("phone", clr_prev["payload"]["updates"])
+            self.assertEqual(clr_prev["payload"]["updates"]["phone"], "")
+            self.assertEqual(clr_prev["changes"][0]["after"], "— (Empty)")
+
+            clr_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": clr_prev["action_id"],
+                    "action_type": clr_prev["action_type"],
+                    "payload": clr_prev["payload"],
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(clr_conf.status_code, 200)
+            self.assertTrue(json.loads(clr_conf.data)["ok"])
+
+            # Verify empty phone persists and lookup displays cleanly as "—"
+            stu_lkp = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Find student VBHS-2601"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(stu_lkp["type"], "answer")
+            phone_hl = next((h for h in stu_lkp["highlights"] if h["label"] == "Phone"), None)
+            self.assertIsNotNone(phone_hl)
+            self.assertEqual(phone_hl["value"], "—")
+
+            # Verify updating phone again afterward works cleanly from "—" to new value
+            reupd_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Update phone for VBHS-2601 to 9123456780"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(reupd_prev["type"], "action_preview")
+            self.assertEqual(reupd_prev["changes"][0]["before"], "—")
+            self.assertEqual(reupd_prev["changes"][0]["after"], "9123456780")
+
+            # Compulsory field clear is refused directly (no clarify loop)
+            comp_refuse = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Remove student name for VBHS-2601 and keep empty"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(comp_refuse["type"], "answer")
+            self.assertIn("unable to do that", comp_refuse["reply"].lower())
+            self.assertIn("compulsory", comp_refuse["reply"].lower())
+
+            # Notice: clear optional description vs refuse compulsory title
+            not_clr_desc = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Clear notice 1 message and keep empty"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertIn(not_clr_desc["type"], ("action_preview", "answer"))
+            not_clr_title = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Remove notice 1 title and keep empty"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(not_clr_title["type"], "answer")
+            self.assertIn("unable to do that", not_clr_title["reply"].lower())
+
             audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
             self.assertTrue(os.path.exists(audit_path))
             with open(audit_path, "r", encoding="utf-8") as f:
