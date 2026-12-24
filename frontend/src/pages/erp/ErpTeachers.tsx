@@ -30,6 +30,7 @@ import {
   fetchErpTeachers,
   getStoredErpToken,
   getStoredErpUser,
+  subscribeErpDataUpdated,
   updateErpTeacher,
 } from "@/lib/erpApi";
 import { VALID_CLASSES } from "@/lib/firebase";
@@ -125,6 +126,13 @@ export default function ErpTeachers() {
     if (user && user.role === "principal") {
       loadTeachers();
     }
+  }, [user, loadTeachers]);
+
+  useEffect(() => {
+    if (!user || user.role !== "principal") return;
+    return subscribeErpDataUpdated(["teachers"], () => {
+      loadTeachers();
+    });
   }, [user, loadTeachers]);
 
   if (!user || user.role !== "principal") return null;

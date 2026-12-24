@@ -14,6 +14,7 @@ import {
   ZoomIn,
 } from "lucide-react";
 import { getAdminAuthHeaders, getBackendUrl } from "@/lib/firebase";
+import { subscribeErpDataUpdated } from "@/lib/erpApi";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
 import { WebsiteSubShell } from "./WebsiteSubShell";
 
@@ -157,7 +158,13 @@ export default function WebsiteGalleryMemories() {
     const interval = setInterval(() => {
       fetchAllMemories(true);
     }, 4500);
-    return () => clearInterval(interval);
+    const unsub = subscribeErpDataUpdated(["memories", "admissions"], () => {
+      fetchAllMemories(true);
+    });
+    return () => {
+      clearInterval(interval);
+      unsub();
+    };
   }, [fetchAllMemories]);
 
   const counts = useMemo(() => {

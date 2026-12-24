@@ -1287,6 +1287,7 @@ export interface ErpAiActionPreviewResponse {
   action_id: string;
   action_type: string;
   summary: string;
+  scopeBadge?: string;
   isDestructive?: boolean;
   affectedItems?: string[];
   changes: ErpAiChange[];

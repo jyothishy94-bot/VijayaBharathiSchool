@@ -25,6 +25,7 @@ import {
   updateAdmissionStatus,
 } from "@/lib/firebase";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
+import { subscribeErpDataUpdated } from "@/lib/erpApi";
 import { WebsiteSubShell } from "./WebsiteSubShell";
 
 interface PendingMemory {
@@ -105,7 +106,25 @@ export default function WebsiteAdmissions() {
     const unsubscribe = subscribeToAdmissions((data) => {
       setAdmissions(data);
     });
-    return () => unsubscribe();
+    const unsubscribeSync = subscribeErpDataUpdated(["admissions", "seats", "students"], async () => {
+      try {
+        const authHeaders = await getAdminAuthHeaders();
+        const res = await fetch(getBackendUrl("/api/admin/admissions"), {
+          headers: authHeaders,
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const fresh = await res.json();
+          if (Array.isArray(fresh)) setAdmissions(fresh);
+        }
+      } catch {
+        // Ignore live refresh failure
+      }
+    });
+    return () => {
+      unsubscribe();
+      unsubscribeSync();
+    };
   }, []);
 
   useEffect(() => {
@@ -127,9 +146,13 @@ export default function WebsiteAdmissions() {
     };
     loadMemories();
     const interval = setInterval(loadMemories, 4000);
+    const unsubMem = subscribeErpDataUpdated(["memories", "admissions"], () => {
+      loadMemories();
+    });
     return () => {
       active = false;
       clearInterval(interval);
+      unsubMem();
     };
   }, []);
 

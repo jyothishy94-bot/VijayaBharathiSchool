@@ -635,13 +635,23 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                     const isConfirmed = status === "confirmed";
                     const isCancelled = status === "cancelled";
                     const isConfirming = status === "confirming";
+                    const affectedCount = prev.affectedItems?.length || 0;
+                    const isLargeBulk = affectedCount > 10;
+                    const isClearOrReset =
+                      prev.action_type.includes("delete") ||
+                      prev.action_type.includes("clear") ||
+                      prev.payload?.feeMode === "clear" ||
+                      prev.payload?.deleteReceipt === true;
                     const isDestructive = Boolean(
                       prev.isDestructive ||
-                        prev.action_type === "delete_all_notices" ||
-                        prev.action_type === "delete_student" ||
-                        prev.action_type === "delete_notice" ||
-                        prev.payload?.deleteReceipt === true
+                        isClearOrReset ||
+                        isLargeBulk
                     );
+                    const scopeBadgeText =
+                      prev.scopeBadge ||
+                      (affectedCount > 1
+                        ? `BULK • ${affectedCount} records`
+                        : "SINGLE • 1 record");
                     const alertsWithPhone = (entry.whatsappAlerts || []).filter(
                       (a) => a.hasPhone
                     );
@@ -661,7 +671,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                         >
                           {/* Preview Card Header */}
                           <div
-                            className={`px-3.5 py-2.5 border-b flex items-center justify-between gap-2 ${
+                            className={`px-3.5 py-2.5 border-b flex items-center justify-between gap-2 flex-wrap ${
                               isConfirmed
                                 ? "bg-emerald-100/70 border-emerald-200 text-emerald-900"
                                 : isCancelled
@@ -684,22 +694,37 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                   ? "Confirmed & Applied"
                                   : isCancelled
                                     ? "Action Cancelled"
-                                    : isDestructive
+                                    : isClearOrReset
                                       ? "Destructive Action • Confirm"
-                                      : "Confirmation Required"}
+                                      : isLargeBulk
+                                        ? "Large Bulk Update • Confirm"
+                                        : "Confirmation Required"}
                               </span>
                             </div>
-                            <span className="px-2 py-0.5 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono font-bold text-slate-700 shrink-0">
-                              {prev.action_type}
-                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <span
+                                className={`px-2 py-0.5 rounded-full border text-[10px] font-extrabold tracking-wide ${
+                                  affectedCount > 1
+                                    ? "bg-amber-100/90 border-amber-300 text-amber-950"
+                                    : "bg-white/90 border-slate-200 text-slate-700"
+                                }`}
+                              >
+                                {scopeBadgeText}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-white/90 border border-slate-200 text-[10px] font-mono font-bold text-slate-700">
+                                {prev.action_type}
+                              </span>
+                            </div>
                           </div>
 
                           <div className="p-3.5 space-y-2.5 text-xs">
                             {isDestructive && !isConfirmed && !isCancelled && (
-                              <div className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[11px] font-semibold flex items-center gap-1.5">
+                              <div className="px-2.5 py-2 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-[11px] font-semibold flex items-center gap-1.5">
                                 <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
                                 <span>
-                                  Permanent delete warning — please review the affected items before applying.
+                                  {isClearOrReset
+                                    ? "Destructive delete / reset warning — please review the affected records before applying."
+                                    : `Large bulk update warning — ${affectedCount} records will be modified at once.`}
                                 </span>
                               </div>
                             )}
@@ -711,17 +736,31 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                             </p>
 
                             {prev.affectedItems && prev.affectedItems.length > 0 && !isConfirmed && (
-                              <div className="px-2.5 py-2 rounded-xl bg-rose-50/70 border border-rose-200 text-[11px] text-rose-950 space-y-0.5">
-                                <p className="font-bold text-[10px] uppercase tracking-wider text-rose-700">
-                                  Affected Items ({prev.affectedItems.length})
+                              <div
+                                className={`px-2.5 py-2 rounded-xl border text-[11px] space-y-0.5 ${
+                                  isClearOrReset
+                                    ? "bg-rose-50/70 border-rose-200 text-rose-950"
+                                    : "bg-[#FDF6EC]/80 border-amber-200 text-slate-800"
+                                }`}
+                              >
+                                <p
+                                  className={`font-bold text-[10px] uppercase tracking-wider ${
+                                    isClearOrReset ? "text-rose-700" : "text-amber-800"
+                                  }`}
+                                >
+                                  Sample Affected Items ({prev.affectedItems.length})
                                 </p>
                                 <ul className="list-disc pl-4 space-y-0.5">
                                   {prev.affectedItems.slice(0, 8).map((item, idx) => (
-                                    <li key={idx}>{item}</li>
+                                    <li key={idx} className="break-words">{item}</li>
                                   ))}
                                   {prev.affectedItems.length > 8 && (
-                                    <li className="italic text-rose-700">
-                                      +{prev.affectedItems.length - 8} more item(s)
+                                    <li
+                                      className={`italic font-semibold ${
+                                        isClearOrReset ? "text-rose-700" : "text-[#244B3C]"
+                                      }`}
+                                    >
+                                      + {prev.affectedItems.length - 8} more...
                                     </li>
                                   )}
                                 </ul>

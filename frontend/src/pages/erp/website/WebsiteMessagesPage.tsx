@@ -12,8 +12,11 @@ import {
 import {
   ContactMessage,
   deleteContactMessage,
+  getAdminAuthHeaders,
+  getBackendUrl,
   subscribeToContactMessages,
 } from "@/lib/firebase";
+import { subscribeErpDataUpdated } from "@/lib/erpApi";
 import { ErpConfirmModal } from "@/components/ErpConfirmModal";
 import { WebsiteSubShell } from "./WebsiteSubShell";
 
@@ -42,7 +45,25 @@ export default function WebsiteMessagesPage() {
     const unsubscribe = subscribeToContactMessages((data) => {
       setMessages(data);
     });
-    return () => unsubscribe();
+    const unsubSync = subscribeErpDataUpdated(["messages"], async () => {
+      try {
+        const authHeaders = await getAdminAuthHeaders();
+        const res = await fetch(getBackendUrl("/api/admin/messages"), {
+          headers: authHeaders,
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const fresh = await res.json();
+          if (Array.isArray(fresh)) setMessages(fresh);
+        }
+      } catch {
+        // Ignore live refresh failure
+      }
+    });
+    return () => {
+      unsubscribe();
+      unsubSync();
+    };
   }, []);
 
   const filtered = messages

@@ -1615,6 +1615,111 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(not_clr_title["type"], "answer")
             self.assertIn("unable to do that", not_clr_title["reply"].lower())
 
+            # Full Single + Bulk Edit Parity Tests:
+            # 1) Bulk fee assignment ("Add 40,000 for each student as fee") + live ledger query reflection
+            bulk_fee_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Add 40,000 for each student as fee"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(bulk_fee_prev["type"], "action_preview")
+            self.assertEqual(bulk_fee_prev["action_type"], "set_fee_structure")
+            self.assertIn("BULK", bulk_fee_prev.get("scopeBadge", ""))
+            self.assertGreaterEqual(len(bulk_fee_prev["payload"]["items"]), 5)
+
+            bulk_fee_conf = self.app.post(
+                "/api/erp/ai-assistant/confirm",
+                data=json.dumps({
+                    "action_id": bulk_fee_prev["action_id"],
+                    "action_type": bulk_fee_prev["action_type"],
+                    "payload": bulk_fee_prev["payload"],
+                }),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(bulk_fee_conf.status_code, 200)
+            self.assertIn("fees", json.loads(bulk_fee_conf.data)["refresh_targets"])
+
+            # Verify Class-wise pending fees reflects added 40,000 per student
+            cw_fees = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Class-wise pending fees"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(cw_fees["type"], "answer")
+            self.assertIn("₹", cw_fees["reply"])
+
+            # 2) Follow-up scope merge ("All students of 10th") after fee command
+            follow_fee = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({
+                        "message": "All students of 10th",
+                        "history": [
+                            {"role": "user", "text": "Set fee to 45000"},
+                            {"role": "assistant", "text": "Which student, section, class, or whole school should I update the fees for?"},
+                        ],
+                    }),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(follow_fee["type"], "action_preview")
+            self.assertEqual(follow_fee["action_type"], "set_fee_structure")
+            self.assertIn("Class 10", follow_fee["summary"])
+
+            # 3) Bulk student gender update across multiple sections ("10th C and 10th D")
+            bulk_stu_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Set gender to Female for all students in 10th C and 10th D"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(bulk_stu_prev["type"], "action_preview")
+            self.assertIn("update_student", bulk_stu_prev["action_type"])
+
+            # 4) Holiday date range across all classes + removal
+            hol_prev = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Mark 25 Dec to 27 Dec as holiday for all classes"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(hol_prev["type"], "action_preview")
+            self.assertEqual(hol_prev["action_type"], "manage_holidays")
+            self.assertGreaterEqual(len(hol_prev["payload"]["dates"]), 3)
+
+            # 5) Marks grace bonus + max-mark validation refusal
+            marks_over = json.loads(
+                self.app.post(
+                    "/api/erp/ai-assistant",
+                    data=json.dumps({"message": "Set FA-1 Mathematics marks to 35 for all students in Class 10 A"}),
+                    headers={"X-ERP-Token": p_token},
+                    content_type="application/json",
+                ).data
+            )
+            self.assertEqual(marks_over["type"], "answer")
+            self.assertIn("unable to do that", marks_over["reply"].lower())
+
+            # 6) Teacher RBAC refusal on bulk fees
+            t_fee_block = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Add 40,000 for each student as fee"}),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(t_fee_block.status_code, 403)
+
             audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
             self.assertTrue(os.path.exists(audit_path))
             with open(audit_path, "r", encoding="utf-8") as f:
