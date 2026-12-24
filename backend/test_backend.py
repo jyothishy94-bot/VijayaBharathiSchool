@@ -1099,12 +1099,15 @@ class TestBackend(unittest.TestCase):
             self.assertEqual(len(t_read_data["rows"]), 1)
             self.assertEqual(t_read_data["rows"][0][1], "VBHS-AI-01")
 
-            # Teacher rejected (403) for another class, fees modification, notices, admissions, teacher accounts
+            # Teacher rejected (403) for another class, fees modification, notices, admissions, teacher accounts, website settings
             for forbidden_msg in (
                 "Show Class 8 attendance",
                 "Close admissions",
                 "Post a holiday notice tomorrow: Rain Holiday",
                 "Collect 5000 fee for VBHS-AI-01",
+                "Update fee for VBHS-AI-01 to 5000",
+                "Modify website settings",
+                "Update FA-1 Mathematics marks for VBHS-AI-02 to 20",
                 "Change teacher password for teacher.9a",
             ):
                 resp = self.app.post(
@@ -1114,6 +1117,19 @@ class TestBackend(unittest.TestCase):
                     content_type="application/json",
                 )
                 self.assertEqual(resp.status_code, 403, f"Expected 403 for teacher prompt: {forbidden_msg}")
+
+            # Tenglish attendance prompt targets specific absent student instead of marking whole section present
+            teng_prev = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Aarav absent pettu"}),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(teng_prev.status_code, 200)
+            teng_json = json.loads(teng_prev.data)
+            self.assertEqual(teng_json["type"], "action_preview")
+            self.assertEqual(teng_json["action_type"], "mark_attendance")
+            self.assertEqual(teng_json["payload"]["records"].get("VBHS-AI-01"), "Absent")
 
             # Teacher rejected (403) on /confirm for Principal-only or out-of-scope actions
             self.assertEqual(

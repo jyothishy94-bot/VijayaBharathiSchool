@@ -6417,7 +6417,7 @@ def _ai_fallback_plan(message, user, today_ist):
         date_val = tomorrow_ist
 
     grade, section = _ai_extract_grade_section_from_text(raw)
-    adm_m = re.search(r"\b(VBHS[-_]?\d+)\b", raw, re.IGNORECASE)
+    adm_m = re.search(r"\b(VBHS[-_][A-Za-z0-9-]+|VBHS\d+[A-Za-z0-9-]*)\b", raw, re.IGNORECASE)
     adm_no = adm_m.group(1).upper() if adm_m else ""
 
     exam_name = ""
@@ -6550,6 +6550,31 @@ def _ai_fallback_plan(message, user, today_ist):
             params["notice_description"] = parts[1] if len(parts) > 1 else parts[0]
         return {"intent": "write", "query_type": "", "action_type": "post_notice", "params": params, "reply": "", "suggested_followups": []}
 
+    # Website / app settings modification (Principal only)
+    if any(
+        k in low
+        for k in (
+            "website setting",
+            "school setting",
+            "app setting",
+            "school phone",
+            "closed message",
+            "admissions message",
+            "gallery memor",
+        )
+    ) and any(
+        k in low
+        for k in ("update", "change", "modify", "edit", "set", "delete", "approve", "reject")
+    ):
+        return {
+            "intent": "write",
+            "query_type": "",
+            "action_type": "manage_admissions",
+            "params": params,
+            "reply": "",
+            "suggested_followups": [],
+        }
+
     # Seat / vacancy updates
     if any(k in low for k in ("seat", "seats", "vacancy", "vacancies")) and any(k in low for k in ("set", "update", "change", "make", "increase", "decrease", "pettu")):
         nums = [int(n) for n in re.findall(r"(?<!class\s)(?<!grade\s)\b(\d+)\b(?!\s*(?:st|nd|rd|th))", low)]
@@ -6562,14 +6587,28 @@ def _ai_fallback_plan(message, user, today_ist):
         return {"intent": "write", "query_type": "", "action_type": "update_vacancies", "params": params, "reply": "", "suggested_followups": []}
 
     # Fee payment / structure
-    if any(k in low for k in ("fee", "fees", "payment", "receipt", "tuition")) and any(k in low for k in ("collect", "record", "pay", "paid", "add", "receive", "structure", "set")):
-        if "structure" in low or "set " in low:
+    fee_write_verbs = (
+        "collect", "record", "pay", "paid", "add", "receive",
+        "set", "update", "modify", "edit", "change", "delete", "remove",
+        "waive", "adjust", "pettu",
+    )
+    if (
+        any(k in low for k in ("fee", "fees", "payment", "receipt", "tuition", "concession"))
+        and (
+            any(k in low for k in fee_write_verbs)
+            or (
+                any(k in low for k in ("structure", "concession", "discount"))
+                and not any(k in low for k in ("what", "show", "view", "check", "list", "how much"))
+            )
+        )
+    ):
+        if any(k in low for k in ("structure", "concession", "waive", "discount")) or "set " in low:
             return {"intent": "write", "query_type": "", "action_type": "fee_structure", "params": params, "reply": "", "suggested_followups": []}
         amt_m = re.search(r"(?:₹|rs\.?\s*|amount\s+)?(\d+(?:\.\d{1,2})?)", low)
         if amt_m:
             params["amount"] = float(amt_m.group(1))
         if not adm_no:
-            for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40})$", raw, re.IGNORECASE)
+            for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40}?)(?:\s+to\b|$)", raw, re.IGNORECASE)
             if for_m:
                 params["student_query"] = for_m.group(1).strip()
         return {"intent": "write", "query_type": "", "action_type": "record_fee_payment", "params": params, "reply": "", "suggested_followups": []}
@@ -6583,11 +6622,11 @@ def _ai_fallback_plan(message, user, today_ist):
             score_m = re.search(r"\bto\s+(\d+(?:\.\d+)?)\b", low)
             stu_tok = adm_no
             if not stu_tok:
-                for_m = re.search(r"\bfor\s+([A-Za-z][A-Za-z\s.]{1,40}?)(?:\s+to\b|\s+in\b|$)", raw, re.IGNORECASE)
+                for_m = re.search(r"\b(?:for|of)\s+([A-Za-z0-9][A-Za-z0-9\s.#-]{0,40}?)(?:\s+to\b|\s+in\b|$)", raw, re.IGNORECASE)
                 if for_m:
                     stu_tok = for_m.group(1).strip()
             if not stu_tok and "absent" in low:
-                abs_m = re.search(r"\b(?:mark|set)\s+([A-Za-z][A-Za-z\s.]{1,40}?)\s+absent\b", raw, re.IGNORECASE)
+                abs_m = re.search(r"\b(?:mark|set)\s+([A-Za-z0-9][A-Za-z0-9\s.#-]{0,40}?)\s+absent\b", raw, re.IGNORECASE)
                 if abs_m:
                     stu_tok = abs_m.group(1).strip()
             if score_m or "absent" in low:
@@ -6600,7 +6639,7 @@ def _ai_fallback_plan(message, user, today_ist):
             return {"intent": "write", "query_type": "", "action_type": "update_marks", "params": params, "reply": "", "suggested_followups": []}
 
     # Mark attendance
-    if any(k in low for k in ("mark ", "pettu", "declare")) and any(k in low for k in ("present", "absent", "attendance", "holiday", "selavu")):
+    if any(k in low for k in ("mark ", "pettu", "cheyyi", "chey", "declare")) and any(k in low for k in ("present", "absent", "attendance", "holiday", "selavu")):
         if "holiday" in low or "selavu" in low:
             params["day_type"] = "holiday"
             params["apply_all_classes"] = any(k in low for k in ("all class", "whole school", "entire school", "school holiday"))
@@ -6608,8 +6647,15 @@ def _ai_fallback_plan(message, user, today_ist):
             params["holiday_reason"] = reason_m.group(1).strip() if reason_m else "School Holiday"
         elif "absent" in low and not any(k in low for k in ("all absent", "section absent", "everyone absent")):
             m_abs = re.search(r"\b(?:mark|set)\s+(.+?)\s+absent\b", raw, re.IGNORECASE)
+            if not m_abs:
+                m_abs = re.search(r"^(.+?)\s+absent\s+(?:pettu|cheyyi|chey|cheyandi|mark)\b", raw, re.IGNORECASE)
             if m_abs:
-                cand = re.sub(r"\b(today|yesterday|in|class\s+\d+|section\s+[a-d])\b", "", m_abs.group(1), flags=re.IGNORECASE).strip()
+                cand = m_abs.group(1)
+                cand = re.sub(r"\b(?:class|grade|std)\.?\s*(?:10|[1-9]|lkg|ukg)(?:\s*[- ]*\s*[a-d])?\b", " ", cand, flags=re.IGNORECASE)
+                cand = re.sub(r"\b(?:section|sec)\.?\s*[a-d]\b", " ", cand, flags=re.IGNORECASE)
+                cand = re.sub(r"\b(?:10|[1-9])(?:st|nd|rd|th)?\s*[- ]*[a-d]\b", " ", cand, flags=re.IGNORECASE)
+                cand = re.sub(r"\b(?:today|yesterday|tomorrow|in|for|of|students?)\b", " ", cand, flags=re.IGNORECASE)
+                cand = re.sub(r"\s+", " ", cand).strip(" ,.-")
                 if cand:
                     params["absent_students"] = [x.strip() for x in re.split(r"\s*(?:,|and)\s*", cand) if x.strip()]
         else:
@@ -6831,14 +6877,27 @@ def _ai_check_teacher_rbac(user, plan, raw_message):
     if query_type == "admissions_status" and any(k in low for k in ("applicant", "application", "pending review")):
         return ("Access denied. Website admission applications can only be reviewed by the Principal.", 403)
 
-    adm_param = str(params.get("admission_no") or "").strip()
-    if adm_param:
+    adm_candidates = []
+    if str(params.get("admission_no") or "").strip():
+        adm_candidates.append(str(params.get("admission_no") or "").strip())
+    for item in (params.get("marks_updates") or []):
+        if isinstance(item, dict):
+            s_tok = str(item.get("student") or "").strip()
+            if re.match(r"^(?:VBHS[-_][A-Za-z0-9-]+|VBHS\d+[A-Za-z0-9-]*)$", s_tok, re.IGNORECASE):
+                adm_candidates.append(s_tok)
+    for item in list(params.get("absent_students") or []) + list(params.get("present_students") or []):
+        s_tok = str(item or "").strip()
+        if re.match(r"^(?:VBHS[-_][A-Za-z0-9-]+|VBHS\d+[A-Za-z0-9-]*)$", s_tok, re.IGNORECASE):
+            adm_candidates.append(s_tok)
+
+    if adm_candidates:
         all_students = _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
-        target_stu = _find_student_by_admission_no(all_students, adm_param)
-        if target_stu:
-            stu_err = _check_teacher_class_access(user, target_stu.get("grade"), target_stu.get("section"))
-            if stu_err:
-                return (stu_err[0].get("error") or f"Access denied. Limited to {scope_label}.", 403)
+        for adm_param in adm_candidates:
+            target_stu = _find_student_by_admission_no(all_students, adm_param)
+            if target_stu:
+                stu_err = _check_teacher_class_access(user, target_stu.get("grade"), target_stu.get("section"))
+                if stu_err:
+                    return (stu_err[0].get("error") or f"Access denied. Limited to {scope_label}.", 403)
 
     return None
 
@@ -7753,6 +7812,15 @@ def _ai_prepare_write_preview(user, plan, raw_message):
 
         absent_targets = params.get("absent_students") or []
         present_targets = params.get("present_students") or []
+        if not mark_all and not absent_targets and not present_targets:
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"Please specify which student(s) in {grade} - Section {section} to mark absent or present, or say 'Mark {grade} {section} present today'.",
+                "highlights": [],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": [f"Mark {grade} {section} present today"],
+            })
         unresolved = []
 
         for q_item in absent_targets:
@@ -8036,7 +8104,8 @@ def _ai_prepare_write_preview(user, plan, raw_message):
         if nid:
             matches = [n for n in notices if str(n.get("id") or "") == nid]
         elif ntitle:
-            matches = [n for n in notices if ntitle in str(n.get("title") or "").lower()]
+            exact = [n for n in notices if str(n.get("title") or "").strip().lower() == ntitle]
+            matches = exact if exact else [n for n in notices if ntitle in str(n.get("title") or "").lower()]
 
         if len(matches) != 1:
             rows = [[str(n.get("id") or ""), str(n.get("date") or ""), str(n.get("category") or ""), str(n.get("title") or "")] for n in notices]
