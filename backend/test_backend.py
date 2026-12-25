@@ -1882,6 +1882,140 @@ class TestBackend(unittest.TestCase):
                 v_ok_data = json.loads(v_ok.data)
                 self.assertEqual(v_ok_data["transcript"], "Close admissions")
                 self.assertEqual(v_ok_data["type"], "action_preview")
+
+                # 9) Bug Fix #1: 5-Mode Photo Scan (verify_students, update_students_scan, image_qa, holidayWarning)
+                app_module._call_erp_ai_gemini_multimodal = lambda *args, **kwargs: (
+                    json.dumps({
+                        "mode": "attendance",  # Even if Vision guesses attendance, server respects user prompt + phone list!
+                        "class_name": "Class 9",
+                        "section": "A",
+                        "notes": "Only student name and phone number provided",
+                        "rows": [
+                            {"roll_no": "01", "sheet_name": "Aarav Reddy", "sheet_phone": "9999988888", "value": "", "confidence": "high", "note": ""},
+                        ],
+                    }),
+                    "gemini-3.5-flash-lite",
+                )
+                ver_resp = self.app.post(
+                    "/api/erp/ai-assistant/scan-register",
+                    json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "Check the names and phone numbers whether they match properly or not"},
+                    headers={"X-ERP-Token": p_token},
+                )
+                self.assertEqual(ver_resp.status_code, 200)
+                ver_data = json.loads(ver_resp.data)
+                self.assertEqual(ver_data["type"], "answer")
+                self.assertEqual(ver_data["columns"], ["ROLL", "DB STUDENT", "SHEET NAME", "DB PHONE", "SHEET PHONE", "STATUS"])
+                self.assertIn("Phone Mismatch", ver_data["rows"][0][5])
+                self.assertIn("phone_sync_preview", ver_data)
+                self.assertEqual(ver_data["phone_sync_preview"]["mode"], "update_students_scan")
+
+                # Teacher gets verification answer WITHOUT phone_sync_preview, and gets 403 on update_students_scan
+                t_ver_resp = self.app.post(
+                    "/api/erp/ai-assistant/scan-register",
+                    json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "Check the names and phone numbers"},
+                    headers={"X-ERP-Token": t_token},
+                )
+                self.assertEqual(t_ver_resp.status_code, 200)
+                self.assertNotIn("phone_sync_preview", json.loads(t_ver_resp.data))
+
+                self.assertEqual(
+                    self.app.post(
+                        "/api/erp/ai-assistant/scan-register",
+                        json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "Update phone numbers from this photo"},
+                        headers={"X-ERP-Token": t_token},
+                    ).status_code,
+                    403,
+                )
+
+                # Principal update_students_scan -> confirm updates student phone
+                upd_scan_resp = self.app.post(
+                    "/api/erp/ai-assistant/scan-register",
+                    json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "Update phone numbers from this photo"},
+                    headers={"X-ERP-Token": p_token},
+                )
+                self.assertEqual(upd_scan_resp.status_code, 200)
+                upd_scan_data = json.loads(upd_scan_resp.data)
+                self.assertEqual(upd_scan_data["type"], "scan_preview")
+                self.assertEqual(upd_scan_data["mode"], "update_students_scan")
+                self.assertEqual(upd_scan_data["action_type"], "update_students")
+
+                # General image_qa mode
+                app_module._call_erp_ai_gemini_multimodal = lambda *args, **kwargs: (
+                    json.dumps({
+                        "mode": "image_qa",
+                        "answer_text": "The circular states school reopens on Monday.",
+                        "rows": [],
+                    }),
+                    "gemini-3.5-flash-lite",
+                )
+                qa_resp = self.app.post(
+                    "/api/erp/ai-assistant/scan-register",
+                    json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "When does school reopen according to this circular?"},
+                    headers={"X-ERP-Token": p_token},
+                )
+                self.assertEqual(qa_resp.status_code, 200)
+                self.assertEqual(json.loads(qa_resp.data)["type"], "answer")
+                self.assertIn("Monday", json.loads(qa_resp.data)["reply"])
+
+                # 10) Bug Fix #2: Holiday detection on duplicate "Mark today as a holiday" & working-day warnings
+                hol_today_prev = json.loads(
+                    self.app.post(
+                        "/api/erp/ai-assistant",
+                        data=json.dumps({"message": "Mark today as a holiday"}),
+                        headers={"X-ERP-Token": p_token},
+                        content_type="application/json",
+                    ).data
+                )
+                self.assertEqual(hol_today_prev["type"], "action_preview")
+                self.assertEqual(hol_today_prev["action_type"], "manage_holidays")
+                hol_conf = self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    json={
+                        "action_id": hol_today_prev["action_id"],
+                        "action_type": hol_today_prev["action_type"],
+                        "payload": hol_today_prev["payload"],
+                    },
+                    headers={"X-ERP-Token": p_token},
+                )
+                self.assertEqual(hol_conf.status_code, 200)
+
+                # Saying "Mark today as a holiday" again returns read-only answer (not Working / Unmarked!)
+                hol_dup = json.loads(
+                    self.app.post(
+                        "/api/erp/ai-assistant",
+                        data=json.dumps({"message": "Mark today as a holiday"}),
+                        headers={"X-ERP-Token": p_token},
+                        content_type="application/json",
+                    ).data
+                )
+                self.assertEqual(hol_dup["type"], "answer")
+                self.assertIn("already marked as a holiday", hol_dup["reply"].lower())
+                self.assertIn("Change holiday reason", hol_dup["suggested_followups"])
+
+                # Marking attendance on that holiday warns cleanly
+                att_on_hol = json.loads(
+                    self.app.post(
+                        "/api/erp/ai-assistant",
+                        data=json.dumps({"message": "Mark Aarav absent today"}),
+                        headers={"X-ERP-Token": p_token},
+                        content_type="application/json",
+                    ).data
+                )
+                self.assertEqual(att_on_hol["type"], "action_preview")
+                self.assertTrue(att_on_hol["isDestructive"])
+                self.assertIn("Holiday", att_on_hol["reply"])
+
+                # Removing / reverting to working day clears holiday cleanly
+                hol_rm = json.loads(
+                    self.app.post(
+                        "/api/erp/ai-assistant",
+                        data=json.dumps({"message": "Mark today as working day"}),
+                        headers={"X-ERP-Token": p_token},
+                        content_type="application/json",
+                    ).data
+                )
+                self.assertEqual(hol_rm["type"], "action_preview")
+                self.assertEqual(hol_rm["payload"]["mode"], "remove_holidays")
             finally:
                 app_module._call_erp_ai_gemini_multimodal = orig_mm_fn
 

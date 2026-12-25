@@ -420,7 +420,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
     const userMsg: ChatEntry = {
       id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       role: "user",
-      text: hint ? `📷 Register scan • ${hint}` : "📷 Register photo uploaded",
+      text: hint ? `📷 Photo • ${hint}` : "📷 Photo scan",
     };
 
     setMessages((prev) => [...prev, userMsg]);
@@ -720,7 +720,30 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
     }
 
     let payloadToConfirm: Record<string, unknown>;
-    if (scan.mode === "attendance") {
+    if (scan.mode === "update_students_scan") {
+      const updatesList: Array<{ admissionNo: string; updates: Record<string, string> }> = [];
+      for (const r of activeRows) {
+        const cleanVal = r.value.trim();
+        if (!cleanVal) {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === entryId
+                ? {
+                    ...m,
+                    actionError: `Please enter a valid ${r.field || "phone"} value for ${r.studentName || r.rawName} (or uncheck Use).`,
+                  }
+                : m
+            )
+          );
+          return;
+        }
+        updatesList.push({
+          admissionNo: r.admissionNo,
+          updates: { [r.field || "phone"]: cleanVal },
+        });
+      }
+      payloadToConfirm = { updatesList };
+    } else if (scan.mode === "attendance") {
       const records: Record<string, "Present" | "Absent"> = {};
       for (const r of activeRows) {
         records[r.admissionNo] = r.value === "Absent" ? "Absent" : "Present";
@@ -1255,7 +1278,11 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                             </div>
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="px-2 py-0.5 rounded-full bg-white border border-amber-200 text-[10px] font-extrabold text-[#244B3C]">
-                                {scan.mode === "attendance" ? "Attendance" : "Marks"}
+                                {scan.mode === "attendance"
+                                  ? "Attendance"
+                                  : scan.mode === "update_students_scan"
+                                    ? "Update Student Phones"
+                                    : "Marks"}
                               </span>
                               <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-[10px] font-bold text-slate-700">
                                 {scan.grade || "Class"}
@@ -1273,6 +1300,13 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                           </div>
 
                           <div className="p-3 space-y-2.5 text-xs">
+                            {scan.holidayWarning && !isConfirmed && !isCancelled && (
+                              <div className="px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-[11px] font-semibold flex items-start gap-1.5">
+                                <AlertTriangle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+                                <span>{scan.holidayWarning}</span>
+                              </div>
+                            )}
+
                             <p className="font-semibold text-slate-900 leading-relaxed">
                               {isConfirmed && entry.confirmedMessage
                                 ? entry.confirmedMessage
@@ -1280,7 +1314,7 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                             </p>
 
                             {/* Context Strip: Date or Exam / Subject / Max */}
-                            {!isConfirmed && !isCancelled && (
+                            {!isConfirmed && !isCancelled && scan.mode !== "update_students_scan" && (
                               <div className="flex flex-wrap items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
                                 {scan.mode === "attendance" ? (
                                   <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
@@ -1317,8 +1351,18 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                     <tr>
                                       <th className="py-1.5 px-2 whitespace-nowrap">Roll</th>
                                       <th className="py-1.5 px-2 whitespace-nowrap">Student</th>
+                                      {scan.mode === "update_students_scan" && (
+                                        <>
+                                          <th className="py-1.5 px-2 whitespace-nowrap">Field</th>
+                                          <th className="py-1.5 px-2 whitespace-nowrap">Before (DB)</th>
+                                        </>
+                                      )}
                                       <th className="py-1.5 px-2 whitespace-nowrap">
-                                        {scan.mode === "attendance" ? "Status" : `Score / ${scan.maxMarks}`}
+                                        {scan.mode === "attendance"
+                                          ? "Status"
+                                          : scan.mode === "update_students_scan"
+                                            ? "After (Sheet)"
+                                            : `Score / ${scan.maxMarks}`}
                                       </th>
                                       <th className="py-1.5 px-1.5 text-center whitespace-nowrap">Use</th>
                                     </tr>
@@ -1398,6 +1442,16 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                               </p>
                                             ) : null}
                                           </td>
+                                          {scan.mode === "update_students_scan" && (
+                                            <>
+                                              <td className="py-1.5 px-2 whitespace-nowrap align-top text-slate-600 font-semibold">
+                                                {row.field || "phone"}
+                                              </td>
+                                              <td className="py-1.5 px-2 whitespace-nowrap align-top text-slate-500">
+                                                {row.beforeValue || "—"}
+                                              </td>
+                                            </>
+                                          )}
                                           <td className="py-1.5 px-2 whitespace-nowrap align-top">
                                             {scan.mode === "attendance" ? (
                                               <button
@@ -1419,6 +1473,20 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                                               >
                                                 {row.value === "Absent" ? "Absent" : "Present"}
                                               </button>
+                                            ) : scan.mode === "update_students_scan" ? (
+                                              <input
+                                                type="tel"
+                                                disabled={isConfirming || isCancelled || !row.included}
+                                                value={row.value}
+                                                onChange={(e) =>
+                                                  updateScanRow(entry.id, row.rowId, {
+                                                    value: e.target.value,
+                                                    needsReview: false,
+                                                    confidence: "high",
+                                                  })
+                                                }
+                                                className="w-28 px-2 py-1 rounded-lg border border-slate-300 bg-white text-[11px] font-bold text-[#244B3C] outline-none"
+                                              />
                                             ) : (
                                               <div className="flex items-center gap-1">
                                                 <input
@@ -1923,6 +1991,21 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                           </div>
                         )}
 
+                        {/* Optional 1-Tap Phone Sync Action after Photo Verification */}
+                        {ans?.phone_sync_preview && (
+                          <div className="pt-0.5">
+                            <button
+                              type="button"
+                              disabled={isSending}
+                              onClick={() => appendAssistantPayload(ans.phone_sync_preview!)}
+                              className="w-full py-2 px-3 rounded-xl bg-[#244B3C] hover:opacity-95 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 shadow-xs disabled:opacity-50"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                              <span>Update mismatched/missing phone numbers from this photo</span>
+                            </button>
+                          </div>
+                        )}
+
                         {/* Suggested Follow-up Chips */}
                         {ans?.suggested_followups &&
                           ans.suggested_followups.length > 0 && (
@@ -2018,10 +2101,10 @@ export function ErpAiAssistant({ user }: ErpAiAssistantProps) {
                       />
                       <div className="min-w-0">
                         <p className="text-[11px] font-bold text-[#244B3C] truncate">
-                          Register Photo Ready ({pendingScanImage.sizeKb} KB)
+                          Photo Ready ({pendingScanImage.sizeKb} KB)
                         </p>
                         <p className="text-[10px] text-slate-600 truncate">
-                          Optional: add hint like &ldquo;10th A Maths FA1&rdquo; and tap Send
+                          Ask to check names/phones, mark attendance, or enter marks
                         </p>
                       </div>
                     </div>

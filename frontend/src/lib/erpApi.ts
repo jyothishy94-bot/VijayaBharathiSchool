@@ -1272,6 +1272,7 @@ export interface ErpAiAnswerResponse {
   columns: string[];
   rows: string[][];
   suggested_followups: string[];
+  phone_sync_preview?: ErpAiScanPreviewResponse;
 }
 
 export interface ErpAiClarifyResponse {
@@ -1307,6 +1308,8 @@ export interface ErpAiScanRow {
   grade: string;
   section: string;
   matched: boolean;
+  field?: string;
+  beforeValue?: string;
   value: string;
   absent: boolean;
   confidence: "high" | "medium" | "low";
@@ -1327,8 +1330,8 @@ export interface ErpAiScanPreviewResponse {
   type: "scan_preview";
   reply: string;
   action_id: string;
-  mode: "attendance" | "marks";
-  action_type: "mark_attendance" | "update_marks";
+  mode: "attendance" | "marks" | "update_students_scan";
+  action_type: "mark_attendance" | "update_marks" | "update_students";
   grade: string;
   section: string;
   date: string;
@@ -1341,6 +1344,7 @@ export interface ErpAiScanPreviewResponse {
   rosterOptions: ErpAiScanRosterOption[];
   rows: ErpAiScanRow[];
   notes?: string;
+  holidayWarning?: string;
 }
 
 export type ErpAiAssistantResponse =

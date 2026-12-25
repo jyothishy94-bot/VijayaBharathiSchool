@@ -7280,7 +7280,7 @@ def _ai_build_system_instruction(user, today_ist):
         '    "student_query": "", "admission_no": "", "roll_no": "", "phone": "", "gender": "", "missing_phone": false, "count_only": false,\n'
         '    "exam_name": "", "subject": "", "score_delta": null, "all_subjects": false,\n'
         '    "absent_students": [], "present_students": [], "mark_all_status": "",\n'
-        '    "day_type": "working", "holiday_reason": "", "holiday_remove": false, "apply_all_classes": false,\n'
+        '    "day_type": "working", "holiday_reason": "", "holiday_reason_explicit": false, "holiday_remove": false, "apply_all_classes": false,\n'
         '    "marks_updates": [{"student": "", "subject": "", "examScore": null, "internalScore": null, "score": null, "absent": false}],\n'
         '    "notice_title": "", "notice_description": "", "notice_category": "CIRCULAR", "notice_date": "", "notice_id": "", "notice_index": null, "notice_indices": [], "new_title": "", "notices_to_post": [],\n'
         '    "seats": null, "seat_status": "", "iit_total": null, "is_iit": false, "class_names": [],\n'
@@ -7885,15 +7885,25 @@ def _ai_fallback_plan(message, user, today_ist, history=None, _depth=0):
             return {"intent": "write", "query_type": "", "action_type": "mark_attendance", "params": params, "reply": "", "suggested_followups": []}
         return {"intent": "write", "query_type": "", "action_type": "clear_attendance", "params": params, "reply": "", "suggested_followups": []}
 
-    # Holidays (Add or Remove, single date or date range, section/class/all classes)
-    if any(k in low for k in ("holiday", "holidays", "selavu")) and any(k in low for k in ("mark", "set", "declare", "add", "remove", "delete", "cancel", "clear", "pettu", "cheyyi", "chey")):
+    # Holidays (Add, Change Reason, or Remove / Revert to Working Day)
+    if (
+        (any(k in low for k in ("holiday", "holidays", "selavu")) and any(k in low for k in ("mark", "set", "declare", "add", "remove", "delete", "cancel", "clear", "change", "update", "rename", "undo", "pettu", "cheyyi", "chey", "teesey")))
+        or (any(k in low for k in ("working day", "regular day")) and any(k in low for k in ("mark", "set", "make", "change", "revert", "back to")))
+    ):
         params["day_type"] = "holiday"
-        params["holiday_remove"] = any(k in low for k in ("remove", "delete", "cancel", "clear", "undo", "teesey"))
-        reason_m = re.search(r"(?:reason|for|due to|named?)[:\s]+(.+)$", raw, re.IGNORECASE)
-        if reason_m and not any(k in reason_m.group(1).lower() for k in ("all class", "whole school", "10th", "class ")):
-            params["holiday_reason"] = reason_m.group(1).strip()
+        is_working_revert = any(k in low for k in ("working day", "regular day"))
+        params["holiday_remove"] = is_working_revert or any(k in low for k in ("remove", "delete", "cancel", "clear", "undo", "teesey"))
+        if role == "principal" and not grade and not section and not section_pairs:
+            params["apply_all_classes"] = True
+        reason_m = re.search(r"(?:reason(?:\s+to)?|for|due to|named?|to)\s*[:\s]+(.+)$", raw, re.IGNORECASE)
+        if not params["holiday_remove"] and reason_m and not any(k in reason_m.group(1).lower() for k in ("all class", "whole school", "10th", "class ", "today", "tomorrow", "holiday")):
+            params["holiday_reason"] = reason_m.group(1).strip(" .\"'")
+            params["holiday_reason_explicit"] = True
         else:
             params["holiday_reason"] = "School Holiday"
+            params["holiday_reason_explicit"] = False
+        if not params["holiday_remove"] and any(k in low for k in ("change holiday reason", "update holiday reason")) and not params["holiday_reason_explicit"]:
+            params["holiday_reason_missing"] = True
         return {"intent": "write", "query_type": "", "action_type": "manage_holidays", "params": params, "reply": "", "suggested_followups": []}
 
     # Mark attendance (supports single/multi/except/bulk/date ranges)
@@ -9927,6 +9937,68 @@ def _ai_unable_to_clear_response(field_label, extra_guidance="", followups=None)
     })
 
 
+def _ai_summarize_existing_day_statuses(all_attendance, pairs_list, dates_range):
+    """Inspect real attendance/holiday documents across (dates_range x pairs_list) for accurate BEFORE state & warnings."""
+    holiday_cnt = 0
+    saved_holiday_cnt = 0
+    sunday_cnt = 0
+    working_cnt = 0
+    unmarked_cnt = 0
+    holiday_reasons = []
+    affected_items = []
+
+    for dv in dates_range:
+        for pg, ps in pairs_list:
+            d_info = _resolve_date_day_status(all_attendance, pg, ps, dv)
+            if d_info["isHoliday"]:
+                holiday_cnt += 1
+                if d_info["alreadyMarked"]:
+                    saved_holiday_cnt += 1
+                elif d_info["isDefaultSunday"]:
+                    sunday_cnt += 1
+                r_txt = str(d_info.get("holidayReason") or "School Holiday").strip()
+                if r_txt and r_txt not in holiday_reasons:
+                    holiday_reasons.append(r_txt)
+                cur_label = f"Holiday: {r_txt}"
+            elif d_info["alreadyMarked"]:
+                working_cnt += 1
+                cur_label = "Marked Working"
+            else:
+                unmarked_cnt += 1
+                cur_label = "Unmarked"
+            affected_items.append(f"{dv} • {pg} - Sec {ps} ({cur_label})")
+
+    total_ops = len(dates_range) * len(pairs_list)
+    reason_summary = ", ".join(holiday_reasons[:3]) if holiday_reasons else "School Holiday"
+    if holiday_cnt == total_ops and total_ops > 0:
+        before_status = f"Holiday ({reason_summary})"
+    elif working_cnt == total_ops and total_ops > 0:
+        before_status = "Marked Working Day"
+    elif unmarked_cnt == total_ops and total_ops > 0:
+        before_status = "Unmarked"
+    else:
+        parts = []
+        if holiday_cnt:
+            parts.append(f"{holiday_cnt} Holiday ({reason_summary})")
+        if working_cnt:
+            parts.append(f"{working_cnt} Working")
+        if unmarked_cnt:
+            parts.append(f"{unmarked_cnt} Unmarked")
+        before_status = ", ".join(parts) or "Unmarked"
+
+    return {
+        "total_ops": total_ops,
+        "holiday_cnt": holiday_cnt,
+        "saved_holiday_cnt": saved_holiday_cnt,
+        "sunday_cnt": sunday_cnt,
+        "working_cnt": working_cnt,
+        "unmarked_cnt": unmarked_cnt,
+        "reason_summary": reason_summary,
+        "before_status": before_status,
+        "affected_items": affected_items,
+    }
+
+
 def _ai_prepare_write_preview(user, plan, raw_message, history=None):
     action_type = str(plan.get("action_type") or "").strip().lower()
     params = plan.get("params") if isinstance(plan.get("params"), dict) else {}
@@ -9990,26 +10062,118 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                         return _no_store_json({"error": f"Attendance for {pg} Sec {ps} on {dv} is already locked. Only the Principal can modify it.", "reply": f"I'm unable to do that because {pg} Sec {ps} on {dv} is already submitted and locked."}, 403)
 
         total_ops = len(dates_range) * len(pairs_list)
-        affected_items = [
-            f"{dv} • {pg} - Sec {ps}"
-            for dv in dates_range
-            for pg, ps in pairs_list
-        ]
+        day_state = _ai_summarize_existing_day_statuses(all_attendance, pairs_list, dates_range)
         date_span = f"{dates_range[0]} to {dates_range[-1]}" if len(dates_range) > 1 else dates_range[0]
+
+        def _format_pairs_summary(plist):
+            by_g = {}
+            for pg, ps in plist:
+                by_g.setdefault(pg, []).append(ps)
+            parts = []
+            for pg in sorted(by_g.keys(), key=lambda c: ERP_GRADE_ORDER.get(c, 999)):
+                secs = ", ".join(sorted(by_g[pg]))
+                parts.append(f"{pg} {secs}")
+            if len(parts) <= 4:
+                return ", ".join(parts)
+            return ", ".join(parts[:3]) + f" (+{len(parts) - 3} more classes)"
+
+        if bool(params.get("holiday_reason_missing")) and not holiday_remove:
+            return _no_store_json({
+                "type": "clarify",
+                "reply": f"What new holiday reason would you like to set for {date_span}?",
+                "options": [
+                    "Change holiday reason to Festival Holiday",
+                    "Change holiday reason to Rain Holiday",
+                ],
+                "highlights": [], "columns": [], "rows": [],
+                "suggested_followups": [
+                    "Change holiday reason to Festival Holiday",
+                    "Change holiday reason to Rain Holiday",
+                ],
+            })
+
+        if holiday_remove and day_state["saved_holiday_cnt"] == 0:
+            if day_state["sunday_cnt"] > 0:
+                return _no_store_json({
+                    "type": "answer",
+                    "reply": f"{date_span} is a default Sunday holiday (not a saved custom holiday record).",
+                    "highlights": [], "columns": [], "rows": [],
+                    "suggested_followups": ["Today's attendance"],
+                })
+            return _no_store_json({
+                "type": "answer",
+                "reply": f"No saved holiday was found for {date_span} in the selected class/section(s).",
+                "highlights": [], "columns": [], "rows": [],
+                "suggested_followups": ["Today's attendance"],
+            })
+
+        already_holiday_all = (not holiday_remove) and (day_state["saved_holiday_cnt"] == total_ops) and total_ops > 0
+        already_holiday_partial = (not holiday_remove) and (0 < day_state["holiday_cnt"] < total_ops)
+        wants_reason_change = bool(params.get("holiday_reason_explicit")) or (
+            any(k in raw_message.lower() for k in ("change", "update", "rename", "reason"))
+            and holiday_reason.lower() != day_state["reason_summary"].lower()
+        )
+
+        if already_holiday_all and not wants_reason_change:
+            sec_summary = _format_pairs_summary(pairs_list)
+            date_tok = date_span if len(dates_range) > 1 else ("today" if date_span == today_ist else date_span)
+            return _no_store_json({
+                "type": "answer",
+                "reply": (
+                    f"{date_span} is already marked as a Holiday across all {len(pairs_list)} section(s) "
+                    f"({sec_summary}) — Reason: {day_state['reason_summary']}."
+                ),
+                "highlights": [
+                    {"label": "DATE", "value": date_span},
+                    {"label": "CURRENT STATUS", "value": f"Holiday ({day_state['reason_summary']})"},
+                    {"label": "SECTIONS", "value": f"{len(pairs_list)} ({sec_summary})"},
+                ],
+                "columns": [],
+                "rows": [],
+                "suggested_followups": (
+                    [f"Remove holiday for {date_tok}", "Change holiday reason"]
+                    if role == "principal"
+                    else ["Today's attendance"]
+                ),
+            })
+
+        if holiday_remove:
+            reply_msg = f"Ready to REMOVE holiday for {date_span} across {len(pairs_list)} section(s) ({total_ops} roster-day records):"
+        elif already_holiday_all:
+            reply_msg = (
+                f"⚠️ {date_span} is already marked as a Holiday ({day_state['reason_summary']}) across all {len(pairs_list)} section(s). "
+                f"Confirm to update the holiday reason to '{holiday_reason}':"
+            )
+        elif already_holiday_partial:
+            reply_msg = (
+                f"⚠️ Note: {day_state['holiday_cnt']}/{total_ops} section-day(s) on {date_span} are already marked as Holiday ({day_state['reason_summary']}). "
+                f"Confirm to apply Holiday ({holiday_reason}) across {len(pairs_list)} section(s):"
+            )
+        else:
+            reply_msg = f"Ready to MARK holiday ({holiday_reason}) for {date_span} across {len(pairs_list)} section(s) ({total_ops} roster-day records):"
+
+        changes_list = [
+            {"field": "Date(s)", "before": date_span, "after": f"{len(dates_range)} day(s)"},
+            {"field": "Target Sections", "before": day_state["before_status"], "after": "All Classes" if apply_all else ", ".join(f"{g} Sec {s}" for g, s in pairs_list[:6])},
+            {"field": "Status", "before": day_state["before_status"], "after": "Cleared / Working" if holiday_remove else f"Holiday ({holiday_reason})"},
+        ]
+        if (already_holiday_all or already_holiday_partial) and not holiday_remove:
+            changes_list.append({
+                "field": "Holiday Notice",
+                "before": f"Already Holiday ({day_state['reason_summary']})",
+                "after": f"Will overwrite with Holiday ({holiday_reason})",
+            })
+
         return _no_store_json({
             "type": "action_preview",
-            "reply": f"Ready to {'REMOVE holiday' if holiday_remove else f'MARK holiday ({holiday_reason})'} for {date_span} across {len(pairs_list)} section(s) ({total_ops} roster-day records):",
+            "reply": reply_msg,
             "action_id": f"act_{uuid.uuid4().hex[:10]}",
             "action_type": "manage_holidays",
-            "isDestructive": holiday_remove or total_ops > 10,
+            "isDestructive": holiday_remove or total_ops > 10 or (day_state["working_cnt"] > 0 and not holiday_remove),
             "scopeBadge": f"{'BULK' if total_ops > 1 else 'SINGLE'} • {total_ops} record{'s' if total_ops != 1 else ''}",
-            "affectedItems": affected_items,
+            "affectedItems": day_state["affected_items"],
             "summary": f"{'Remove holiday' if holiday_remove else f'Mark Holiday ({holiday_reason})'} for {date_span} ({len(pairs_list)} section(s))",
-            "changes": [
-                {"field": "Date(s)", "before": date_span, "after": f"{len(dates_range)} day(s)"},
-                {"field": "Target Sections", "before": "—", "after": "All Classes" if apply_all else ", ".join(f"{g} Sec {s}" for g, s in pairs_list[:6])},
-                {"field": "Status", "before": "Holiday" if holiday_remove else "Working / Unmarked", "after": "Cleared / Working" if holiday_remove else f"Holiday ({holiday_reason})"},
-            ],
+            "changes": changes_list,
             "payload": {
                 "mode": "remove_holidays" if holiday_remove else "mark_holidays",
                 "dates": dates_range,
@@ -10115,23 +10279,57 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
         if day_type == "holiday":
             holiday_reason = str(params.get("holiday_reason") or "").strip() or "School Holiday"
             if apply_all:
-                pairs = {
-                    (_stu_grade(s), _stu_section(s))
-                    for s in active_students
-                    if _stu_grade(s) and _stu_section(s)
-                }
-                if not pairs:
-                    pairs = {("Class 9", "A")}
+                pairs = sorted(
+                    {
+                        (_stu_grade(s), _stu_section(s))
+                        for s in active_students
+                        if _stu_grade(s) and _stu_section(s)
+                    } or {("Class 9", "A")},
+                    key=lambda p: (ERP_GRADE_ORDER.get(p[0], 999), p[1]),
+                )
+                day_state = _ai_summarize_existing_day_statuses(all_attendance, pairs, [date_str])
+                wants_reason_change = bool(params.get("holiday_reason_explicit")) or (
+                    any(k in raw_message.lower() for k in ("change", "update", "rename", "reason"))
+                    and holiday_reason.lower() != day_state["reason_summary"].lower()
+                )
+                if day_state["saved_holiday_cnt"] == len(pairs) and not wants_reason_change:
+                    date_tok = "today" if date_str == today_ist else date_str
+                    return _no_store_json({
+                        "type": "answer",
+                        "reply": f"{date_str} is already marked as a Holiday across all {len(pairs)} section(s) — Reason: {day_state['reason_summary']}.",
+                        "highlights": [
+                            {"label": "DATE", "value": date_str},
+                            {"label": "CURRENT STATUS", "value": f"Holiday ({day_state['reason_summary']})"},
+                            {"label": "SECTIONS", "value": str(len(pairs))},
+                        ],
+                        "columns": [],
+                        "rows": [],
+                        "suggested_followups": [f"Remove holiday for {date_tok}", "Change holiday reason"],
+                    })
+                if day_state["holiday_cnt"] == len(pairs):
+                    hol_reply = (
+                        f"⚠️ {date_str} is already marked as a Holiday ({day_state['reason_summary']}) across all {len(pairs)} class/section rosters. "
+                        f"Confirm to update the holiday reason to '{holiday_reason}':"
+                    )
+                elif day_state["holiday_cnt"] > 0:
+                    hol_reply = (
+                        f"⚠️ Note: {day_state['holiday_cnt']}/{len(pairs)} sections on {date_str} are already marked as Holiday ({day_state['reason_summary']}). "
+                        f"Confirm to mark {date_str} as a school-wide Holiday ({holiday_reason}):"
+                    )
+                else:
+                    hol_reply = f"Ready to mark {date_str} as a school-wide Holiday ({holiday_reason}) across {len(pairs)} class/section rosters."
                 return _no_store_json({
                     "type": "action_preview",
-                    "reply": f"Ready to mark {date_str} as a school-wide Holiday ({holiday_reason}) across {len(pairs)} class/section rosters.",
+                    "reply": hol_reply,
                     "action_id": f"act_{uuid.uuid4().hex[:10]}",
                     "action_type": "mark_attendance",
+                    "isDestructive": day_state["working_cnt"] > 0,
+                    "affectedItems": day_state["affected_items"],
                     "summary": f"Mark Holiday ({holiday_reason}) on {date_str} for ALL {len(pairs)} classes/sections",
                     "changes": [
-                        {"field": "Date", "before": "Working Day / Unmarked", "after": date_str},
-                        {"field": "Day Type", "before": "Working", "after": f"Holiday ({holiday_reason})"},
-                        {"field": "Scope", "before": "All Classes", "after": f"{len(pairs)} Class/Section Rosters"},
+                        {"field": "Date", "before": date_str, "after": date_str},
+                        {"field": "Day Type", "before": day_state["before_status"], "after": f"Holiday ({holiday_reason})"},
+                        {"field": "Scope", "before": day_state["before_status"], "after": f"{len(pairs)} Class/Section Rosters"},
                     ],
                     "payload": {
                         "dayType": "holiday",
@@ -10160,11 +10358,17 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                 return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
 
             before_state = f"Holiday ({day_info['holidayReason']})" if day_info["isHoliday"] else ("Marked Working Day" if day_info["alreadyMarked"] else "Not Marked")
+            single_hol_reply = (
+                f"⚠️ {req_grade} - Section {req_sec} on {date_str} is already marked as a Holiday ({day_info['holidayReason']}). Confirm only if you want to update it to Holiday ({holiday_reason})."
+                if day_info["isHoliday"]
+                else f"Ready to mark {req_grade} - Section {req_sec} on {date_str} as Holiday ({holiday_reason})."
+            )
             return _no_store_json({
                 "type": "action_preview",
-                "reply": f"Ready to mark {req_grade} - Section {req_sec} on {date_str} as Holiday ({holiday_reason}).",
+                "reply": single_hol_reply,
                 "action_id": f"act_{uuid.uuid4().hex[:10]}",
                 "action_type": "mark_attendance",
+                "isDestructive": day_info["alreadyMarked"] and not day_info["isHoliday"],
                 "summary": f"Mark {req_grade} - Section {req_sec} on {date_str} as Holiday: {holiday_reason}",
                 "changes": [
                     {"field": "Class & Section", "before": before_state, "after": f"{req_grade} - Section {req_sec}"},
@@ -10267,12 +10471,17 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
         all_whatsapp_alerts = []
         total_present = 0
         total_absent = 0
+        holiday_conflict_sections = []
 
         for g_item, s_item in affected_pairs:
             day_info = _resolve_date_day_status(all_attendance, g_item, s_item, date_str)
             if role == "teacher" and day_info["alreadyMarked"]:
                 err_txt = f"Attendance for {g_item} - Section {s_item} on {date_str} is already submitted and locked. Only the Principal can modify it."
                 return _no_store_json({"error": err_txt, "reply": err_txt}, 403)
+            if day_info["isHoliday"]:
+                holiday_conflict_sections.append(
+                    f"{g_item} - Sec {s_item} ({day_info['holidayReason'] or 'Holiday'})"
+                )
 
             cls_students = students_by_pair.get((g_item, s_item), [])
             if not cls_students:
@@ -10311,13 +10520,26 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                     else "Unmarked today: others marked Present"
                 )
             )
+            before_sec_str = (
+                f"Holiday ({day_info['holidayReason'] or 'Holiday'})"
+                if day_info["isHoliday"]
+                else (
+                    f"Marked ({len(cls_students)} students)"
+                    if day_info["alreadyMarked"]
+                    else f"Unmarked ({len(cls_students)} students)"
+                )
+            )
             changes.append({
                 "field": f"{g_item} - Sec {s_item} ({date_str})",
-                "before": f"Marked ({len(cls_students)} students)" if day_info["alreadyMarked"] else f"Unmarked ({len(cls_students)} students)",
+                "before": before_sec_str,
                 "after": f"{p_cnt} Present, {a_cnt} Absent ({note_mode})",
             })
             for adm, (stu_obj, target_st) in pair_overrides.items():
-                prev_st = _normalize_attendance_status(existing_records.get(adm)) if day_info["alreadyMarked"] else "Unmarked"
+                prev_st = (
+                    f"Holiday ({day_info['holidayReason'] or 'Holiday'})"
+                    if day_info["isHoliday"]
+                    else (_normalize_attendance_status(existing_records.get(adm)) if day_info["alreadyMarked"] else "Unmarked")
+                )
                 changes.append({
                     "field": f"{_stu_name(stu_obj)} (Roll {_stu_roll(stu_obj) or '—'}, {g_item} - Sec {s_item})",
                     "before": prev_st or "Unmarked",
@@ -10343,6 +10565,13 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                 "suggested_followups": ["Today's attendance"],
             })
 
+        if holiday_conflict_sections:
+            changes.insert(0, {
+                "field": "Holiday Conflict Warning",
+                "before": "; ".join(holiday_conflict_sections[:4]) + ("..." if len(holiday_conflict_sections) > 4 else ""),
+                "after": "Will overwrite Holiday with Working-Day Attendance",
+            })
+
         alerts_ready = sum(1 for a in all_whatsapp_alerts if a["hasPhone"])
         if all_whatsapp_alerts:
             changes.append({
@@ -10360,6 +10589,11 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
 
         total_records = len(section_updates)
         affected_preview = [f"{u['date']} • {u['grade']} Sec {u['section']}" for u in section_updates]
+        hol_warn_prefix = (
+            f"⚠️ Warning: {date_str} is currently marked as a Holiday ({holiday_conflict_sections[0]}). Applying working-day attendance will overwrite the holiday status. "
+            if holiday_conflict_sections
+            else ""
+        )
 
         if len(section_updates) == 1:
             only_sec = section_updates[0]
@@ -10375,7 +10609,7 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                 "records": only_sec["records"],
                 "section_updates": section_updates,
             }
-            reply_out = f"Here is the attendance plan for {only_sec['grade']} - Section {only_sec['section']} on {date_str}:"
+            reply_out = f"{hol_warn_prefix}Here is the attendance plan for {only_sec['grade']} - Section {only_sec['section']} on {date_str}:"
         else:
             sec_labels = ", ".join(f"{u['grade']} Sec {u['section']}" for u in section_updates[:6])
             if len(section_updates) > 6:
@@ -10387,14 +10621,14 @@ def _ai_prepare_write_preview(user, plan, raw_message, history=None):
                 "date": date_str,
                 "section_updates": section_updates,
             }
-            reply_out = f"Here is the multi-section attendance plan for {date_span} ({len(section_updates)} section-day entries):"
+            reply_out = f"{hol_warn_prefix}Here is the multi-section attendance plan for {date_span} ({len(section_updates)} section-day entries):"
 
         return _no_store_json({
             "type": "action_preview",
             "reply": reply_out,
             "action_id": f"act_{uuid.uuid4().hex[:10]}",
             "action_type": "mark_attendance",
-            "isDestructive": len(section_updates) > 10,
+            "isDestructive": len(section_updates) > 10 or bool(holiday_conflict_sections),
             "scopeBadge": f"{'BULK' if total_records > 1 else 'SINGLE'} • {total_records} roster{'s' if total_records != 1 else ''}",
             "affectedItems": affected_preview if total_records > 1 else [],
             "summary": summary_str,
@@ -12482,6 +12716,13 @@ def _parse_scan_subject_from_text(raw_text):
     return ""
 
 
+def _normalize_phone_digits(raw_phone):
+    digits = re.sub(r"\D", "", str(raw_phone or ""))
+    if len(digits) > 10:
+        return digits[-10:]
+    return digits
+
+
 @app.route("/api/erp/ai-assistant/scan-register", methods=["POST"])
 def erp_ai_assistant_scan_register_route():
     user = verify_erp_token()
@@ -12490,7 +12731,7 @@ def erp_ai_assistant_scan_register_route():
 
     role = user.get("role")
     if role not in ("principal", "teacher"):
-        return _no_store_json({"error": "Forbidden. AI Register Scan is restricted to Principal and Class Teachers."}, 403)
+        return _no_store_json({"error": "Forbidden. AI Photo Scan is restricted to Principal and Class Teachers."}, 403)
 
     if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
         return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
@@ -12502,7 +12743,7 @@ def erp_ai_assistant_scan_register_route():
         "image/jpeg",
     )
     if not image_bytes:
-        return _no_store_json({"error": "Register photo is required."}, 400)
+        return _no_store_json({"error": "Photo is required."}, 400)
     if len(image_bytes) > 5 * 1024 * 1024:
         return _no_store_json({"error": "Image file is too large (max 5 MB after compression)."}, 413)
 
@@ -12542,34 +12783,41 @@ def erp_ai_assistant_scan_register_route():
 
     today_ist = _ist_today_str()
     sys_instruction = (
-        "You are an OCR & structured extraction assistant for Vijaya Bharathi English Medium High School registers.\n"
-        "Inspect the handwritten or printed school register photo carefully.\n"
-        "Auto-detect whether the sheet is:\n"
-        "- 'attendance': columns/marks with P/A, Present/Absent, ticks (✓), or crosses (✗).\n"
-        "- 'marks': exam marks sheet (e.g. FA-1, FA-2, SA-1, SA-2, subject name, max marks, numeric scores or AB/Absent).\n"
-        "Output ONLY a single valid JSON object (no markdown fences) with this exact schema:\n"
+        "You are an intelligent school ERP Vision assistant for Vijaya Bharathi English Medium High School.\n"
+        "Inspect BOTH the user's instruction/hint AND the actual image content carefully.\n"
+        "Choose the EXACT matching mode from these 5 modes:\n"
+        "1. 'verify_students': Use whenever the user asks to check, verify, compare, match, audit, or find differences in names, phone numbers, roll numbers, or student details—OR when the photo shows a student list/contact sheet with names and phone numbers (no attendance ticks or exam marks) and the user did not ask to update.\n"
+        "2. 'update_students_scan': Use when the photo contains student names + phone numbers (or student fields) AND the user explicitly asks to update, fill, sync, or fix phone numbers/details from the photo.\n"
+        "3. 'attendance': Use ONLY when the image actually contains attendance markings (P/A, Present/Absent, ticks ✓, crosses ✗, or absentee list) OR the user explicitly asks to mark attendance. NEVER invent 'Present'/'Absent' if the image only has names and phone numbers!\n"
+        "4. 'marks': Use ONLY when the image actually contains exam marks/scores (e.g. FA-1..4, SA-1..2, subject, scores, AB) OR the user explicitly asks to enter marks.\n"
+        "5. 'image_qa': Use for any other photo + question (circulars, fee receipts/slips, notices, counting items, or answering a specific question about the photo).\n\n"
+        "Output ONLY a single valid JSON object (no markdown fences) with this schema:\n"
         "{\n"
-        '  "mode": "attendance" | "marks",\n'
+        '  "mode": "verify_students" | "update_students_scan" | "attendance" | "marks" | "image_qa",\n'
         '  "class_name": "",\n'
         '  "section": "",\n'
         '  "date": "YYYY-MM-DD",\n'
         '  "exam_type": "",\n'
         '  "subject": "",\n'
         '  "max_marks": null,\n'
+        '  "answer_text": "",\n'
+        '  "answer_columns": [],\n'
+        '  "answer_rows": [],\n'
         '  "notes": "",\n'
         '  "rows": [\n'
-        '    {"roll_no": "", "raw_name": "", "value": "Present|Absent|<number>|AB", "confidence": "high|medium|low", "note": ""}\n'
+        '    {"roll_no": "", "admission_no": "", "sheet_name": "", "sheet_phone": "", "value": "", "confidence": "high|medium|low", "note": ""}\n'
         "  ]\n"
         "}\n"
         "Rules:\n"
-        "1. Extract EVERY student row visible in the register in top-to-bottom order.\n"
-        "2. For attendance, normalize ticks/P/1 to 'Present' and A/✗/0/AB to 'Absent'.\n"
-        "3. For marks, put the numeric score string (e.g. '23' or '18.5') or 'AB' if absent.\n"
-        "4. Mark confidence as 'low' if handwriting is smudged, crossed out, ambiguous, or missing, and briefly explain in 'note'."
+        "- For verify_students / update_students_scan: put student name in 'sheet_name' and phone number in 'sheet_phone' (and roll/adm if visible).\n"
+        "- For attendance: put student name in 'sheet_name' and 'Present' or 'Absent' in 'value'.\n"
+        "- For marks: put student name in 'sheet_name' and numeric score (or 'AB') in 'value'.\n"
+        "- For image_qa: put a clear, direct answer in 'answer_text' (plus 'answer_columns'/'answer_rows' if tabular).\n"
+        "- Mark confidence 'low' if handwriting is smudged, crossed out, or unclear, and explain briefly in 'note'."
     )
     prompt_parts = [f"Today (IST): {today_ist}.", f"Valid classes: {', '.join(VALID_CLASSES)}."]
     if hint:
-        prompt_parts.append(f"User hint: {hint}")
+        prompt_parts.append(f"User instruction: {hint}")
     if raw_class or raw_sec:
         prompt_parts.append(f"Provided class/section: {raw_class} {raw_sec}".strip())
     if raw_exam or raw_subj:
@@ -12589,13 +12837,28 @@ def erp_ai_assistant_scan_register_route():
         )
     except Exception as e:
         err_reason = _sanitize_error_reason(e, api_key)
-        return _no_store_json({"error": f"Could not scan register image: {err_reason}"}, 502)
+        return _no_store_json({"error": f"Could not scan photo: {err_reason}"}, 502)
 
     vision = _ai_extract_json_object(raw_vision)
-    if not isinstance(vision, dict) or not isinstance(vision.get("rows"), list) or len(vision.get("rows")) == 0:
+    if not isinstance(vision, dict):
         return _no_store_json({
             "type": "clarify",
-            "reply": "I couldn't read student rows clearly from that photo. Please try a sharper, well-lit photo of the register (or add a hint like '10th A Maths FA1').",
+            "reply": "I couldn't read that photo clearly. Please try a sharper, well-lit photo or add a short instruction.",
+            "options": [],
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": [],
+        })
+
+    extracted_rows = vision.get("rows") if isinstance(vision.get("rows"), list) else []
+    answer_text = str(vision.get("answer_text") or "").strip()
+    vision_mode = str(vision.get("mode") or "").strip().lower()
+
+    if not extracted_rows and not answer_text:
+        return _no_store_json({
+            "type": "clarify",
+            "reply": "I couldn't detect any student rows or readable content in that photo. Please upload a clearer photo (or add a hint like '10th A Maths FA1' or 'Check names and phone numbers').",
             "options": [],
             "highlights": [],
             "columns": [],
@@ -12620,7 +12883,7 @@ def erp_ai_assistant_scan_register_route():
             access_err = _check_teacher_class_access(user, chk_g, chk_s)
             if access_err:
                 return _no_store_json({
-                    "error": f"Access denied. Scanned register appears to be for {chk_g} - Section {chk_s}, outside your assigned scope ({_ai_teacher_scope_label(user)}).",
+                    "error": f"Access denied. Scanned photo appears to be for {chk_g} - Section {chk_s}, outside your assigned scope ({_ai_teacher_scope_label(user)}).",
                     "type": "forbidden",
                 }, 403)
         eff_grade = hint_grade or det_grade or ("" if t_grade.upper() == "ALL" else t_grade)
@@ -12630,17 +12893,367 @@ def erp_ai_assistant_scan_register_route():
         eff_sec = hint_sec or det_sec
 
     hint_low = hint.lower()
-    vision_mode = str(vision.get("mode") or "").strip().lower()
-    has_exam_hint = bool(raw_exam or raw_subj or re.search(r"\b(fa[- ]?[1-4]|sa[- ]?[1-2]|marks?|score|exam)\b", hint_low))
-    has_att_hint = bool(re.search(r"\b(attendance|present|absent|roll\s*call)\b", hint_low)) and not has_exam_hint
-    if has_exam_hint:
+    has_exam_hint = bool(raw_exam or raw_subj or re.search(r"\b(fa[- ]?[1-4]|sa[- ]?[1-2]|marks?|score|scores|exam)\b", hint_low))
+    has_att_hint = bool(re.search(r"\b(attendance|present|absent|roll\s*call|haajaru)\b", hint_low)) and not has_exam_hint
+    has_update_hint = bool(re.search(r"\b(update|fill|sync|fix|save|import|set|replace|apply)\b", hint_low)) and bool(re.search(r"\b(phone|phones|mobile|number|numbers|contact|contacts|student|students|details|profile|names?)\b", hint_low))
+    has_verify_hint = bool(re.search(r"\b(check|verify|compare|match|audit|whether|properly|mismatch|mismatches|diff|difference|differences|discrepancy|correct|wrong)\b", hint_low)) and not has_exam_hint and not has_att_hint
+
+    rows_have_phones = any(
+        len(re.sub(r"\D", "", str(r.get("sheet_phone") or r.get("phone") or (r.get("value") if re.search(r"\d{7,}", str(r.get("value") or "")) else "") or ""))) >= 7
+        for r in extracted_rows if isinstance(r, dict)
+    )
+    rows_have_att_marks = any(
+        str(r.get("value") or "").strip().lower() in ("p", "a", "ab", "present", "absent", "tick", "✓", "✔", "x", "✗", "✘")
+        for r in extracted_rows if isinstance(r, dict)
+    )
+    rows_have_numeric_scores = any(
+        re.fullmatch(r"\s*(?:\d{1,3}(?:\.\d+)?|ab|absent)\s*", str(r.get("value") or ""), re.IGNORECASE)
+        for r in extracted_rows if isinstance(r, dict)
+    )
+
+    if has_update_hint and not has_exam_hint and not has_att_hint:
+        mode = "update_students_scan"
+    elif has_verify_hint:
+        mode = "verify_students"
+    elif has_exam_hint:
         mode = "marks"
     elif has_att_hint:
         mode = "attendance"
+    elif vision_mode == "image_qa" or (not extracted_rows and answer_text):
+        mode = "image_qa"
+    elif vision_mode == "update_students_scan":
+        mode = "update_students_scan"
+    elif vision_mode in ("verify_students", "roster_check", "verify") or (rows_have_phones and not rows_have_att_marks and "mark" not in vision_mode):
+        mode = "verify_students"
+    elif vision_mode == "marks" or (rows_have_numeric_scores and not rows_have_att_marks and not rows_have_phones):
+        mode = "marks"
+    elif vision_mode == "attendance" and rows_have_att_marks:
+        mode = "attendance"
+    elif answer_text:
+        mode = "image_qa"
     else:
-        mode = "marks" if "mark" in vision_mode else "attendance"
+        mode = "verify_students"
 
-    # Resolve Date (attendance) or Exam & Subject (marks)
+    if mode == "update_students_scan" and role != "principal":
+        return _no_store_json({
+            "error": "Access denied. Only the Principal can update student profiles or phone numbers.",
+            "type": "forbidden",
+        }, 403)
+
+    # Mode E: General Photo Q&A
+    if mode == "image_qa":
+        ans_cols = [str(c) for c in (vision.get("answer_columns") or [])] if isinstance(vision.get("answer_columns"), list) else []
+        ans_rows = [
+            [str(cell) for cell in r]
+            for r in (vision.get("answer_rows") or [])
+            if isinstance(r, list)
+        ][:60] if isinstance(vision.get("answer_rows"), list) else []
+        highlights = []
+        if eff_grade:
+            highlights.append({"label": "DETECTED CLASS", "value": f"{eff_grade}{f' - Sec {eff_sec}' if eff_sec else ''}"})
+        if extracted_rows:
+            highlights.append({"label": "ROWS DETECTED", "value": str(len(extracted_rows))})
+        return _no_store_json({
+            "type": "answer",
+            "reply": answer_text or str(vision.get("notes") or "Here is what I found in the photo."),
+            "highlights": highlights,
+            "columns": ans_cols if ans_rows else [],
+            "rows": ans_rows if ans_cols else [],
+            "suggested_followups": ["Today's attendance", "List all notices"] if role == "principal" else ["Today's attendance"],
+        })
+
+    all_students = _sort_erp_students([
+        _ai_normalize_student_dict(s)
+        for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+    ])
+    permitted_students = [
+        s for s in all_students
+        if s.get("status", "Active") == "Active"
+        and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
+    ]
+    scoped_students = [
+        s for s in permitted_students
+        if (not eff_grade or s.get("grade") == eff_grade)
+        and (not eff_sec or str(s.get("section") or "A").upper() == eff_sec)
+    ]
+    if not scoped_students and eff_grade:
+        scoped_students = [s for s in permitted_students if s.get("grade") == eff_grade]
+    if not scoped_students:
+        scoped_students = permitted_students
+
+    # Mode A & B: Student List Verification (Read-Only) OR Student Phone/Profile Update Preview
+    if mode in ("verify_students", "update_students_scan"):
+        phone_index = {}
+        for s in scoped_students:
+            p10 = _normalize_phone_digits(_stu_phone(s))
+            if len(p10) == 10:
+                phone_index.setdefault(p10, []).append(s)
+
+        exact_cnt = 0
+        mismatch_cnt = 0
+        missing_in_db_cnt = 0
+        missing_phone_db_cnt = 0
+        mismatch_callouts = []
+        missing_phone_callouts = []
+        verify_table_rows = []
+        update_preview_rows = []
+        matched_pairs_counter = {}
+
+        for idx, raw_row in enumerate(extracted_rows[:100]):
+            if not isinstance(raw_row, dict):
+                continue
+            roll_raw = re.sub(r"^\D+", "", str(raw_row.get("roll_no") or "").strip()) or str(raw_row.get("roll_no") or "").strip()
+            adm_raw = str(raw_row.get("admission_no") or "").strip().upper()
+            sheet_name = str(raw_row.get("sheet_name") or raw_row.get("raw_name") or raw_row.get("name") or "").strip()
+            sheet_phone_raw = str(
+                raw_row.get("sheet_phone")
+                or raw_row.get("phone")
+                or (raw_row.get("value") if re.search(r"\d{7,}", str(raw_row.get("value") or "")) else "")
+                or ""
+            ).strip()
+            sheet_phone_10 = _normalize_phone_digits(sheet_phone_raw)
+            conf = str(raw_row.get("confidence") or "high").strip().lower()
+            if conf not in ("high", "medium", "low"):
+                conf = "medium"
+            note = str(raw_row.get("note") or "").strip()
+
+            matched_stu = None
+            matched_by_phone = False
+
+            if adm_raw:
+                adm_res = find_matching_students(scoped_students, admission_no=adm_raw)
+                if len(adm_res["matches"]) == 1:
+                    matched_stu = adm_res["matches"][0]
+
+            if matched_stu is None and len(re.sub(r"[^A-Za-z]", "", sheet_name)) >= 2:
+                name_res = find_matching_students(scoped_students, query=sheet_name)
+                if len(name_res["matches"]) == 1:
+                    matched_stu = name_res["matches"][0]
+                elif len(name_res["matches"]) > 1:
+                    if roll_raw.isdigit():
+                        clean_r = roll_raw.lstrip("0") or "0"
+                        narrowed = [s for s in name_res["matches"] if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_r]
+                        if len(narrowed) == 1:
+                            matched_stu = narrowed[0]
+                    if matched_stu is None and len(sheet_phone_10) == 10:
+                        narrowed_p = [s for s in name_res["matches"] if _normalize_phone_digits(_stu_phone(s)) == sheet_phone_10]
+                        if len(narrowed_p) == 1:
+                            matched_stu = narrowed_p[0]
+                    if matched_stu is None:
+                        matched_stu = name_res["matches"][0]
+                        conf = "low"
+                        note = note or "Multiple candidates matched; verify selection"
+
+            if matched_stu is None and len(sheet_phone_10) == 10:
+                p_cands = phone_index.get(sheet_phone_10, [])
+                if len(p_cands) == 1:
+                    matched_stu = p_cands[0]
+                    matched_by_phone = True
+
+            if matched_stu is None and roll_raw.isdigit() and eff_grade and eff_sec:
+                roll_res = find_matching_students(scoped_students, roll_no=roll_raw)
+                if len(roll_res["matches"]) == 1:
+                    matched_stu = roll_res["matches"][0]
+
+            if matched_stu is not None:
+                pk = (_stu_grade(matched_stu), _stu_section(matched_stu))
+                matched_pairs_counter[pk] = matched_pairs_counter.get(pk, 0) + 1
+
+            db_name = _stu_name(matched_stu) if matched_stu else ""
+            db_phone_raw = _stu_phone(matched_stu) if matched_stu else ""
+            db_phone_10 = _normalize_phone_digits(db_phone_raw)
+            roll_disp = (_stu_roll(matched_stu) if matched_stu else roll_raw) or "—"
+
+            name_sim = 0.0
+            if matched_stu and sheet_name and db_name:
+                qf = _ai_name_forms(sheet_name)
+                sf = _ai_name_forms(db_name)
+                name_sim = max(
+                    difflib.SequenceMatcher(None, qf["clean"], sf["clean"]).ratio() if qf["clean"] and sf["clean"] else 0.0,
+                    difflib.SequenceMatcher(None, qf["no_init_compact"], sf["no_init_compact"]).ratio() if qf["no_init_compact"] and sf["no_init_compact"] else 0.0,
+                    difflib.SequenceMatcher(None, qf["phon_noinit_compact"], sf["phon_noinit_compact"]).ratio() if qf["phon_noinit_compact"] and sf["phon_noinit_compact"] else 0.0,
+                )
+
+            phone_differs = bool(matched_stu and len(sheet_phone_10) >= 10 and sheet_phone_10 != db_phone_10)
+
+            if matched_stu is None:
+                status_str = "✗ Not Found"
+                missing_in_db_cnt += 1
+            elif matched_by_phone and sheet_name and name_sim < 0.72:
+                status_str = "⚠ Name Spelling Diff"
+                mismatch_cnt += 1
+                mismatch_callouts.append(f"Roll {roll_disp} ({sheet_name} vs {db_name})")
+            elif sheet_phone_10:
+                if not db_phone_10:
+                    status_str = "⚠ DB Phone Empty"
+                    missing_phone_db_cnt += 1
+                    missing_phone_callouts.append(f"Roll {roll_disp} ({db_name})")
+                elif sheet_phone_10 != db_phone_10:
+                    status_str = "⚠ Phone Mismatch"
+                    mismatch_cnt += 1
+                    mismatch_callouts.append(f"Roll {roll_disp} ({db_name})")
+                elif sheet_name and name_sim < 0.85:
+                    status_str = "⚠ Name Spelling Diff"
+                    mismatch_cnt += 1
+                    mismatch_callouts.append(f"Roll {roll_disp} ({sheet_name} vs {db_name})")
+                else:
+                    status_str = "✓ Match"
+                    exact_cnt += 1
+            else:
+                if not db_phone_10:
+                    missing_phone_db_cnt += 1
+                    missing_phone_callouts.append(f"Roll {roll_disp} ({db_name})")
+                if not sheet_name or name_sim >= 0.85:
+                    status_str = "✓ Match" if db_phone_10 else "⚠ DB Phone Empty"
+                    if db_phone_10:
+                        exact_cnt += 1
+                else:
+                    status_str = "⚠ Name Spelling Diff"
+                    mismatch_cnt += 1
+                    mismatch_callouts.append(f"Roll {roll_disp} ({sheet_name} vs {db_name})")
+
+            verify_table_rows.append([
+                roll_disp,
+                db_name or "—",
+                sheet_name or "—",
+                db_phone_raw or "— (Empty)",
+                sheet_phone_raw or "—",
+                status_str,
+            ])
+
+            row_needs_review = (matched_stu is None) or (conf != "high") or (len(sheet_phone_10) < 10)
+            update_preview_rows.append({
+                "rowId": f"scan_row_{idx}",
+                "rollNo": roll_disp,
+                "rawName": sheet_name or f"Roll {roll_raw or idx + 1}",
+                "admissionNo": _stu_adm(matched_stu) if matched_stu else "",
+                "studentName": db_name,
+                "grade": _stu_grade(matched_stu) if matched_stu else eff_grade,
+                "section": _stu_section(matched_stu) if matched_stu else eff_sec,
+                "matched": matched_stu is not None,
+                "field": "phone",
+                "beforeValue": db_phone_raw or "— (Empty)",
+                "value": sheet_phone_10 or sheet_phone_raw,
+                "absent": False,
+                "confidence": conf,
+                "needsReview": row_needs_review,
+                "note": note or ("" if matched_stu else "Student not matched — select from roster"),
+                "included": bool(matched_stu and (phone_differs or mode == "update_students_scan")),
+            })
+
+        if (not eff_grade or not eff_sec) and matched_pairs_counter:
+            dom_pair = max(matched_pairs_counter.items(), key=lambda kv: kv[1])[0]
+            if not eff_grade:
+                eff_grade = dom_pair[0]
+            if not eff_sec:
+                eff_sec = dom_pair[1]
+
+        roster_pool = [
+            s for s in permitted_students
+            if (not eff_grade or _stu_grade(s) == eff_grade)
+            and (not eff_sec or _stu_section(s) == eff_sec)
+        ] or scoped_students
+        roster_options = [
+            {
+                "admissionNo": _stu_adm(s),
+                "rollNo": _stu_roll(s) or "—",
+                "studentName": _stu_name(s),
+                "grade": _stu_grade(s),
+                "section": _stu_section(s),
+            }
+            for s in roster_pool[:120]
+        ]
+
+        scope_desc = f"{eff_grade or 'All Classes'}{f' - Sec {eff_sec}' if eff_sec else ''}"
+
+        if mode == "update_students_scan":
+            matched_upd_cnt = sum(1 for r in update_preview_rows if r["matched"] and r["included"])
+            low_conf_cnt = sum(1 for r in update_preview_rows if r["needsReview"] and r["included"])
+            return _no_store_json({
+                "type": "scan_preview",
+                "reply": (
+                    f"Ready to update phone numbers from photo for {scope_desc}: "
+                    f"{matched_upd_cnt} student record(s) selected"
+                    + (f" ({low_conf_cnt} highlighted for quick review)." if low_conf_cnt else ".")
+                ),
+                "action_id": f"scan_{uuid.uuid4().hex[:10]}",
+                "mode": "update_students_scan",
+                "action_type": "update_students",
+                "grade": eff_grade,
+                "section": eff_sec,
+                "date": today_ist,
+                "examName": "",
+                "subject": "",
+                "maxMarks": 0,
+                "matchedCount": matched_upd_cnt,
+                "totalRows": len(update_preview_rows),
+                "lowConfidenceCount": low_conf_cnt,
+                "rosterOptions": roster_options,
+                "rows": update_preview_rows,
+                "notes": str(vision.get("notes") or "").strip(),
+            })
+
+        # verify_students (Read-Only Answer Card)
+        summary_bits = [f"{exact_cnt} exact match(es)"]
+        if mismatch_cnt:
+            summary_bits.append(f"{mismatch_cnt} mismatch(es): {', '.join(mismatch_callouts[:5])}")
+        if missing_phone_db_cnt:
+            summary_bits.append(f"{missing_phone_db_cnt} missing phone in DB: {', '.join(missing_phone_callouts[:5])}")
+        if missing_in_db_cnt:
+            summary_bits.append(f"{missing_in_db_cnt} not found in ERP")
+
+        verify_reply = f"Checked {len(verify_table_rows)} row(s) for {scope_desc}: " + "; ".join(summary_bits) + "."
+
+        phone_sync_preview = None
+        if role == "principal" and any(r["matched"] and r["included"] for r in update_preview_rows):
+            sync_only_rows = [
+                {**r, "included": True}
+                for r in update_preview_rows
+                if r["included"] or not r["matched"]
+            ]
+            matched_sync_cnt = sum(1 for r in sync_only_rows if r["matched"])
+            low_sync_cnt = sum(1 for r in sync_only_rows if r["needsReview"])
+            phone_sync_preview = {
+                "type": "scan_preview",
+                "reply": f"Editable preview to sync {matched_sync_cnt} mismatched/missing phone number(s) for {scope_desc}:",
+                "action_id": f"scan_{uuid.uuid4().hex[:10]}",
+                "mode": "update_students_scan",
+                "action_type": "update_students",
+                "grade": eff_grade,
+                "section": eff_sec,
+                "date": today_ist,
+                "examName": "",
+                "subject": "",
+                "maxMarks": 0,
+                "matchedCount": matched_sync_cnt,
+                "totalRows": len(sync_only_rows),
+                "lowConfidenceCount": low_sync_cnt,
+                "rosterOptions": roster_options,
+                "rows": sync_only_rows,
+                "notes": "",
+            }
+
+        return _no_store_json({
+            "type": "answer",
+            "reply": verify_reply,
+            "highlights": [
+                {"label": "SCANNED ROWS", "value": str(len(verify_table_rows))},
+                {"label": "EXACT MATCH", "value": str(exact_cnt)},
+                {"label": "MISMATCHES", "value": str(mismatch_cnt)},
+                {"label": "MISSING IN DB", "value": str(missing_in_db_cnt)},
+                {"label": "MISSING PHONE", "value": str(missing_phone_db_cnt)},
+            ],
+            "columns": ["ROLL", "DB STUDENT", "SHEET NAME", "DB PHONE", "SHEET PHONE", "STATUS"],
+            "rows": verify_table_rows,
+            "suggested_followups": (
+                ["Students without phone numbers", "Class-wise student count"]
+                if role == "principal"
+                else ["Today's attendance", "Students in my class"]
+            ),
+            **({"phone_sync_preview": phone_sync_preview} if phone_sync_preview else {}),
+        })
+
+    # Mode C & D: Attendance or Marks Register Scan
     date_candidates = _ai_parse_date_range(hint, default_date="") if hint else []
     eff_date = (
         _normalize_attendance_date(raw_date)
@@ -12667,26 +13280,6 @@ def erp_ai_assistant_scan_register_route():
         or "Mathematics"
     )
 
-    all_students = _sort_erp_students([
-        _ai_normalize_student_dict(s)
-        for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
-    ])
-    permitted_students = [
-        s for s in all_students
-        if s.get("status", "Active") == "Active"
-        and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
-    ]
-    scoped_students = [
-        s for s in permitted_students
-        if (not eff_grade or s.get("grade") == eff_grade)
-        and (not eff_sec or str(s.get("section") or "A").upper() == eff_sec)
-    ]
-    if not scoped_students and eff_grade:
-        scoped_students = [s for s in permitted_students if s.get("grade") == eff_grade]
-    if not scoped_students:
-        scoped_students = permitted_students
-
-    extracted_rows = vision.get("rows") or []
     preview_rows = []
     matched_pairs_counter = {}
 
@@ -12694,7 +13287,7 @@ def erp_ai_assistant_scan_register_route():
         if not isinstance(raw_row, dict):
             continue
         roll_raw = re.sub(r"^\D+", "", str(raw_row.get("roll_no") or "").strip()) or str(raw_row.get("roll_no") or "").strip()
-        raw_name = str(raw_row.get("raw_name") or raw_row.get("name") or "").strip()
+        raw_name = str(raw_row.get("sheet_name") or raw_row.get("raw_name") or raw_row.get("name") or "").strip()
         raw_val = str(raw_row.get("value") or "").strip()
         conf = str(raw_row.get("confidence") or "high").strip().lower()
         if conf not in ("high", "medium", "low"):
@@ -12804,6 +13397,16 @@ def erp_ai_assistant_scan_register_route():
         if not eff_sec:
             eff_sec = dom_pair[1]
 
+    holiday_warning = ""
+    if mode == "attendance" and eff_grade and eff_sec:
+        all_attendance = _load_erp_collection("erp_attendance", ERP_ATTENDANCE_TMP_FILE)
+        day_info = _resolve_date_day_status(all_attendance, eff_grade, eff_sec, eff_date)
+        if day_info["isHoliday"]:
+            holiday_warning = (
+                f"Note: {eff_date} is currently marked as a Holiday ({day_info['holidayReason'] or 'Holiday'}). "
+                "Confirming will overwrite it as a Working Day."
+            )
+
     roster_pool = [
         s for s in permitted_students
         if (not eff_grade or _stu_grade(s) == eff_grade)
@@ -12836,6 +13439,8 @@ def erp_ai_assistant_scan_register_route():
         f"matched {matched_count}/{len(preview_rows)} row(s)"
         + (f" ({low_conf_count} highlighted for quick review)." if low_conf_count else ".")
     )
+    if holiday_warning:
+        reply_msg = f"⚠️ {holiday_warning} {reply_msg}"
 
     return _no_store_json({
         "type": "scan_preview",
@@ -12855,6 +13460,7 @@ def erp_ai_assistant_scan_register_route():
         "rosterOptions": roster_options,
         "rows": preview_rows,
         "notes": str(vision.get("notes") or "").strip(),
+        **({"holidayWarning": holiday_warning} if holiday_warning else {}),
     })
 
 
@@ -14254,7 +14860,7 @@ def erp_ai_assistant_confirm_route():
             user,
             target=updated_names[0] if len(updated_names) == 1 else f"{len(docs_to_save)} students",
             details={"action_type": action_type, "affectedCount": len(docs_to_save), "actionId": action_id},
-            source="ai_assistant",
+            source=audit_source,
         )
         return _no_store_json({
             "ok": True,
