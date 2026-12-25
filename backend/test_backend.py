@@ -1720,11 +1720,177 @@ class TestBackend(unittest.TestCase):
             )
             self.assertEqual(t_fee_block.status_code, 403)
 
+            # 7) PART 1: Class Strength table & Admission Requests vs Seat Availability
+            cs_resp = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "How many students are there per class?"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(cs_resp.status_code, 200)
+            cs_data = json.loads(cs_resp.data)
+            self.assertEqual(cs_data["type"], "answer")
+            self.assertEqual(
+                cs_data["columns"],
+                ["CLASS", "SECTION", "STUDENTS", "BOYS", "GIRLS", "IIT TRACK"],
+            )
+            self.assertEqual(
+                [h["label"] for h in cs_data["highlights"]],
+                ["TOTAL STUDENTS", "CLASSES COVERED", "SECTIONS", "BOYS / GIRLS", "IIT TRACK"],
+            )
+            self.assertGreaterEqual(len(cs_data["rows"]), 2)
+
+            sec_cnt_resp = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "section-wise student count"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(sec_cnt_resp.status_code, 200)
+            sec_cnt_data = json.loads(sec_cnt_resp.data)
+            self.assertEqual(
+                sec_cnt_data["columns"],
+                ["CLASS", "SECTION", "STUDENTS", "BOYS", "GIRLS", "IIT TRACK"],
+            )
+
+            adm_req_resp = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "What about admission request"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(adm_req_resp.status_code, 200)
+            adm_req_data = json.loads(adm_req_resp.data)
+            self.assertEqual(adm_req_data["type"], "answer")
+            self.assertEqual(
+                adm_req_data["columns"],
+                ["REF ID", "APPLICANT NAME", "CLASS", "PARENT PHONE", "STATUS", "DATE"],
+            )
+            self.assertEqual(
+                [h["label"] for h in adm_req_data["highlights"]],
+                ["TOTAL APPLICATIONS", "PENDING REVIEW", "APPROVED", "REJECTED", "ADMISSIONS STATUS"],
+            )
+            self.assertIn("Seat availability", adm_req_data["suggested_followups"])
+
+            seat_resp = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "Seat availability"}),
+                headers={"X-ERP-Token": p_token},
+                content_type="application/json",
+            )
+            self.assertEqual(seat_resp.status_code, 200)
+            seat_data = json.loads(seat_resp.data)
+            self.assertEqual(seat_data["columns"], ["Class", "Open Seats", "Status", "IIT Remaining"])
+
+            # Teacher cannot view admission requests
+            t_adm_req = self.app.post(
+                "/api/erp/ai-assistant",
+                data=json.dumps({"message": "What about admission request"}),
+                headers={"X-ERP-Token": t_token},
+                content_type="application/json",
+            )
+            self.assertEqual(t_adm_req.status_code, 403)
+
+            # 8) PART 2 & 3: Snap-to-Marks / Attendance Scan & Voice-to-ERP
+            orig_mm_fn = app_module._call_erp_ai_gemini_multimodal
+            try:
+                # Scan auth & RBAC checks
+                self.assertEqual(
+                    self.app.post("/api/erp/ai-assistant/scan-register", json={}).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    self.app.post(
+                        "/api/erp/ai-assistant/scan-register",
+                        json={"imageBase64": "aGVsbG8="},
+                        headers={"X-ERP-Token": s_token},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    self.app.post(
+                        "/api/erp/ai-assistant/scan-register",
+                        json={"imageBase64": "aGVsbG8=", "hint": "Class 8 B marks"},
+                        headers={"X-ERP-Token": t_token},
+                    ).status_code,
+                    403,
+                )
+
+                # Mock Gemini Vision returning FA-1 Mathematics marks for Class 9 A (1 valid + 1 over-max)
+                app_module._call_erp_ai_gemini_multimodal = lambda *args, **kwargs: (
+                    json.dumps({
+                        "mode": "marks",
+                        "class_name": "Class 9",
+                        "section": "A",
+                        "exam_type": "FA-1",
+                        "subject": "Mathematics",
+                        "max_marks": 25,
+                        "rows": [
+                            {"roll_no": "01", "raw_name": "Aarav Reddi", "value": "23", "confidence": "high", "note": ""},
+                            {"roll_no": "99", "raw_name": "Unknown Boy", "value": "30", "confidence": "low", "note": "Unclear"},
+                        ],
+                    }),
+                    "gemini-3.5-flash-lite",
+                )
+                scan_resp = self.app.post(
+                    "/api/erp/ai-assistant/scan-register",
+                    json={"imageBase64": "aGVsbG8=", "mimeType": "image/jpeg", "hint": "9th A Maths FA1"},
+                    headers={"X-ERP-Token": t_token},
+                )
+                self.assertEqual(scan_resp.status_code, 200)
+                scan_data = json.loads(scan_resp.data)
+                self.assertEqual(scan_data["type"], "scan_preview")
+                self.assertEqual(scan_data["mode"], "marks")
+                self.assertEqual(scan_data["matchedCount"], 1)
+                self.assertTrue(scan_data["rows"][1]["needsReview"])
+
+                # Confirm scanned mark with source="ai_scan"
+                scan_conf = self.app.post(
+                    "/api/erp/ai-assistant/confirm",
+                    json={
+                        "action_id": scan_data["action_id"],
+                        "action_type": "update_marks",
+                        "source": "ai_scan",
+                        "payload": {
+                            "examName": "FA-1",
+                            "entries": [{"examName": "FA-1", "admissionNo": "VBHS-AI-01", "subject": "Mathematics", "score": 23, "absent": False}],
+                        },
+                    },
+                    headers={"X-ERP-Token": t_token},
+                )
+                self.assertEqual(scan_conf.status_code, 200)
+
+                # Voice-to-ERP: transcription + RBAC + preview
+                app_module._call_erp_ai_gemini_multimodal = lambda *args, **kwargs: (
+                    json.dumps({"transcript": "Close admissions"}),
+                    "gemini-3.5-flash-lite",
+                )
+                v_forbid = self.app.post(
+                    "/api/erp/ai-assistant/voice",
+                    json={"audioBase64": "aGVsbG8=", "mimeType": "audio/webm"},
+                    headers={"X-ERP-Token": t_token},
+                )
+                self.assertEqual(v_forbid.status_code, 403)
+                self.assertEqual(json.loads(v_forbid.data)["transcript"], "Close admissions")
+
+                v_ok = self.app.post(
+                    "/api/erp/ai-assistant/voice",
+                    json={"audioBase64": "aGVsbG8=", "mimeType": "audio/webm"},
+                    headers={"X-ERP-Token": p_token},
+                )
+                self.assertEqual(v_ok.status_code, 200)
+                v_ok_data = json.loads(v_ok.data)
+                self.assertEqual(v_ok_data["transcript"], "Close admissions")
+                self.assertEqual(v_ok_data["type"], "action_preview")
+            finally:
+                app_module._call_erp_ai_gemini_multimodal = orig_mm_fn
+
             audit_path = os.path.join(app_module.TMP_DATA_DIR, "audit_logs.jsonl")
             self.assertTrue(os.path.exists(audit_path))
             with open(audit_path, "r", encoding="utf-8") as f:
                 lines = [json.loads(line) for line in f if line.strip()]
             self.assertTrue(any(item.get("source") == "ai_assistant" for item in lines))
+            self.assertTrue(any(item.get("source") == "ai_scan" for item in lines))
         finally:
             app_module._call_erp_ai_gemini = orig_gemini_fn
             app_module.ADMIN_PASSWORD = orig_pw

@@ -103,11 +103,13 @@ export const ERP_DEACTIVATED_EVENT = "vbhs-erp-deactivated";
 export class ErpApiError extends Error {
   code?: string;
   status?: number;
-  constructor(message: string, code?: string, status?: number) {
+  transcript?: string;
+  constructor(message: string, code?: string, status?: number, transcript?: string) {
     super(message);
     this.name = "ErpApiError";
     this.code = code;
     this.status = status;
+    this.transcript = transcript;
   }
 }
 
@@ -166,12 +168,13 @@ async function parseError(response: Response, fallback: string): Promise<ErpApiE
     const data = await response.json();
     const code = data?.code ? String(data.code) : undefined;
     const msg = data?.error ? String(data.error) : fallback;
+    const transcript = data?.transcript ? String(data.transcript) : undefined;
     if (code === "ACCOUNT_DEACTIVATED" && typeof window !== "undefined") {
       window.dispatchEvent(
         new CustomEvent(ERP_DEACTIVATED_EVENT, { detail: { message: msg } })
       );
     }
-    return new ErpApiError(msg, code, response.status);
+    return new ErpApiError(msg, code, response.status, transcript);
   } catch {
     // Ignore non-JSON body
   }
@@ -1295,10 +1298,64 @@ export interface ErpAiActionPreviewResponse {
   whatsapp_alerts?: ErpAiWhatsappAlert[];
 }
 
+export interface ErpAiScanRow {
+  rowId: string;
+  rollNo: string;
+  rawName: string;
+  admissionNo: string;
+  studentName: string;
+  grade: string;
+  section: string;
+  matched: boolean;
+  value: string;
+  absent: boolean;
+  confidence: "high" | "medium" | "low";
+  needsReview: boolean;
+  note: string;
+  included: boolean;
+}
+
+export interface ErpAiScanRosterOption {
+  admissionNo: string;
+  rollNo: string;
+  studentName: string;
+  grade: string;
+  section: string;
+}
+
+export interface ErpAiScanPreviewResponse {
+  type: "scan_preview";
+  reply: string;
+  action_id: string;
+  mode: "attendance" | "marks";
+  action_type: "mark_attendance" | "update_marks";
+  grade: string;
+  section: string;
+  date: string;
+  examName: string;
+  subject: string;
+  maxMarks: number;
+  matchedCount: number;
+  totalRows: number;
+  lowConfidenceCount: number;
+  rosterOptions: ErpAiScanRosterOption[];
+  rows: ErpAiScanRow[];
+  notes?: string;
+}
+
 export type ErpAiAssistantResponse =
   | ErpAiAnswerResponse
   | ErpAiActionPreviewResponse
-  | ErpAiClarifyResponse;
+  | ErpAiClarifyResponse
+  | ErpAiScanPreviewResponse;
+
+export type ErpAiVoiceResponse = (
+  | ErpAiAnswerResponse
+  | ErpAiActionPreviewResponse
+  | ErpAiClarifyResponse
+) & {
+  transcript: string;
+};
 
 export interface ErpAiConfirmResponse {
   ok: boolean;
@@ -1324,10 +1381,69 @@ export async function sendErpAiMessage(
   return response.json();
 }
 
+export async function scanErpAiRegister(payload: {
+  imageBlob: Blob;
+  fileName?: string;
+  hint?: string;
+  class_name?: string;
+  section?: string;
+  exam_type?: string;
+  subject?: string;
+  date?: string;
+}): Promise<ErpAiAssistantResponse> {
+  const formData = new FormData();
+  formData.append("image", payload.imageBlob, payload.fileName || "register.jpg");
+  if (payload.hint?.trim()) formData.append("hint", payload.hint.trim());
+  if (payload.class_name?.trim()) formData.append("class_name", payload.class_name.trim());
+  if (payload.section?.trim()) formData.append("section", payload.section.trim());
+  if (payload.exam_type?.trim()) formData.append("exam_type", payload.exam_type.trim());
+  if (payload.subject?.trim()) formData.append("subject", payload.subject.trim());
+  if (payload.date?.trim()) formData.append("date", payload.date.trim());
+
+  const response = await fetch(getBackendUrl("/api/erp/ai-assistant/scan-register"), {
+    method: "POST",
+    headers: getErpAuthHeaders(),
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw await parseError(response, "Could not scan the register photo.");
+  }
+
+  return response.json();
+}
+
+export async function sendErpAiVoice(payload: {
+  audioBlob: Blob;
+  mimeType?: string;
+  history?: ErpAiHistoryItem[];
+}): Promise<ErpAiVoiceResponse> {
+  const formData = new FormData();
+  const ext = (payload.mimeType || "").includes("mp4") ? "m4a" : "webm";
+  formData.append("audio", payload.audioBlob, `voice.${ext}`);
+  if (payload.mimeType) formData.append("mimeType", payload.mimeType);
+  if (payload.history && payload.history.length > 0) {
+    formData.append("history", JSON.stringify(payload.history));
+  }
+
+  const response = await fetch(getBackendUrl("/api/erp/ai-assistant/voice"), {
+    method: "POST",
+    headers: getErpAuthHeaders(),
+    body: formData,
+  });
+
+  if (!response.ok) {
+    throw await parseError(response, "Could not process the voice recording.");
+  }
+
+  return response.json();
+}
+
 export async function confirmErpAiAction(payload: {
   action_id?: string;
   action_type: string;
   payload: Record<string, unknown>;
+  source?: string;
 }): Promise<ErpAiConfirmResponse> {
   const response = await fetch(getBackendUrl("/api/erp/ai-assistant/confirm"), {
     method: "POST",

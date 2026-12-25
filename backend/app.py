@@ -6250,6 +6250,9 @@ _AI_READ_QUERY_TYPES = {
     "student_filter",
     "notices_list",
     "list_notices",
+    "class_strength",
+    "list_admission_requests",
+    "seat_availability",
     "seats_status",
     "admissions_status",
     "admissions_list",
@@ -7083,6 +7086,96 @@ def _call_erp_ai_gemini(api_key, system_instruction, history, user_message):
     raise RuntimeError(last_error or "Gemini classification failed")
 
 
+def _call_erp_ai_gemini_multimodal(
+    api_key,
+    system_instruction,
+    prompt_text,
+    media_bytes,
+    mime_type,
+    max_output_tokens=2048,
+):
+    """Invoke Gemini multimodal model with inline image/audio bytes and text instruction."""
+    if not media_bytes:
+        raise RuntimeError("Empty media payload")
+    b64_data = base64.b64encode(media_bytes).decode("ascii")
+    clean_mime = str(mime_type or "application/octet-stream").split(";")[0].strip() or "application/octet-stream"
+    last_error = None
+
+    for model_name in (PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL):
+        try:
+            if requests is not None:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                payload = {
+                    "system_instruction": {"parts": [{"text": system_instruction}]},
+                    "contents": [
+                        {
+                            "role": "user",
+                            "parts": [
+                                {"inline_data": {"mime_type": clean_mime, "data": b64_data}},
+                                {"text": prompt_text},
+                            ],
+                        }
+                    ],
+                    "generationConfig": {
+                        "maxOutputTokens": max_output_tokens,
+                        "temperature": 0.1,
+                    },
+                }
+                resp = requests.post(
+                    url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-goog-api-key": api_key,
+                    },
+                    json=payload,
+                    timeout=35,
+                )
+                if resp.status_code != 200:
+                    err_detail = f"HTTP {resp.status_code}"
+                    try:
+                        err_json = resp.json().get("error") or {}
+                        parts_err = [p for p in (err_json.get("status"), err_json.get("message")) if p]
+                        if parts_err:
+                            err_detail = f"HTTP {resp.status_code}: {' - '.join(parts_err)}"
+                    except Exception:
+                        pass
+                    raise RuntimeError(f"{model_name} failed ({err_detail})")
+
+                resp_json = resp.json()
+                candidates = resp_json.get("candidates") or []
+                if candidates:
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                    reply_text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+                    if reply_text:
+                        return reply_text, model_name
+                raise RuntimeError(f"{model_name} returned an empty response")
+
+            if genai and genai_types:
+                client = genai.Client(api_key=api_key)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        genai_types.Part.from_bytes(data=media_bytes, mime_type=clean_mime),
+                        prompt_text,
+                    ],
+                    config=genai_types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        max_output_tokens=max_output_tokens,
+                    ),
+                )
+                reply_text = (response.text or "").strip()
+                if reply_text:
+                    return reply_text, model_name
+                raise RuntimeError(f"{model_name} returned an empty response")
+
+            raise RuntimeError("No Gemini HTTP client or SDK installed on server")
+        except Exception as e:
+            last_error = _sanitize_error_reason(e, api_key)
+            print(f"ERP AI Multimodal Error ({model_name}): {last_error}")
+
+    raise RuntimeError(last_error or "Gemini multimodal request failed")
+
+
 def _ai_build_live_context_summary(user):
     """Build compact live class/section & notice titles summary for Gemini planning."""
     role = user.get("role", "teacher")
@@ -7159,9 +7252,13 @@ def _ai_build_system_instruction(user, today_ist):
         "8. Read query_type values:\n"
         "   attendance_today, attendance_summary, attendance_below_threshold, attendance_student,\n"
         "   marks_summary, marks_student, fees_summary, fees_pending, fees_student,\n"
-        "   student_lookup, student_filter, list_notices, seats_status, admissions_status,\n"
-        "   admissions_list, teachers_list, memories_list, messages_list, school_overview.\n"
-        "   IMPORTANT: ONLY use 'school_overview' when the user explicitly asks for an overall overview!\n"
+        "   class_strength, student_lookup, student_filter, list_notices,\n"
+        "   seat_availability, list_admission_requests, teachers_list, memories_list, messages_list, school_overview.\n"
+        "   IMPORTANT:\n"
+        "   - Use 'class_strength' whenever asking for student counts per class, per section, class-wise strength, or section-wise count.\n"
+        "   - Use 'list_admission_requests' when asking about admission requests, applications, pending admissions, or who applied.\n"
+        "   - Use 'seat_availability' ONLY when asking about seats, vacancies, open seats, house full, or admissions open/closed status.\n"
+        "   - ONLY use 'school_overview' when the user explicitly asks for a general school overview!\n"
         "9. Write action_type values (BOTH single & bulk supported via target_scope='single'|'multiple_named'|'section'|'class_all_sections'|'filtered'|'school_all'):\n"
         "   - Students: add_students, update_students (supports bulk updates, class promotion, transfers, clear_fields), delete_students\n"
         "   - Attendance/Holidays: mark_attendance, manage_holidays (add or holiday_remove=true across date_from..date_to), clear_attendance\n"
@@ -7437,7 +7534,7 @@ def _ai_fallback_plan(message, user, today_ist, history=None, _depth=0):
             params["admissions_closed_message"] = msg_m.group(1).strip()
         return {"intent": "write", "query_type": "", "action_type": "toggle_admissions", "params": params, "reply": "", "suggested_followups": []}
 
-    if any(k in low for k in ("admission", "admissions", "applicant", "application")):
+    if any(k in low for k in ("admission", "admissions", "applicant", "applicants", "application", "applications", "who applied")):
         if any(k in low for k in ("approve", "reject", "re-upload", "reupload", "enroll", "sync", "delete", "remove")):
             if "approve" in low:
                 params["admission_action"] = "approve"
@@ -7457,8 +7554,17 @@ def _ai_fallback_plan(message, user, today_ist, history=None, _depth=0):
             elif any(k in low for k in ("all admission", "every admission")):
                 params["admission_filter"] = "all"
             return {"intent": "write", "query_type": "", "action_type": "manage_admissions", "params": params, "reply": "", "suggested_followups": []}
-        if any(k in low for k in ("list", "show", "view", "pending", "application", "applicant")):
-            return {"intent": "read", "query_type": "admissions_list", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        if (
+            any(k in low for k in (
+                "admission request", "admission requests", "pending admission", "pending admissions",
+                "who applied", "applications", "application", "applicant", "applicants",
+            ))
+            or (
+                any(k in low for k in ("admission", "admissions"))
+                and any(k in low for k in ("request", "requests", "list", "show", "view", "pending", "applied"))
+            )
+        ):
+            return {"intent": "read", "query_type": "list_admission_requests", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     # Gallery Memories & Contact Messages & Website Settings
     if any(k in low for k in ("memory", "memories", "gallery")):
@@ -8022,11 +8128,24 @@ def _ai_fallback_plan(message, user, today_ist, history=None, _depth=0):
     if any(k in low for k in ("notice", "notices", "circular", "circulars", "announcement")):
         return {"intent": "read", "query_type": "list_notices", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
-    if any(k in low for k in ("seat", "seats", "vacancy", "vacancies")):
-        return {"intent": "read", "query_type": "seats_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+    if any(k in low for k in ("seat", "seats", "vacancy", "vacancies", "open seats", "house full")):
+        return {"intent": "read", "query_type": "seat_availability", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     if "admission" in low:
-        return {"intent": "read", "query_type": "admissions_status", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+        return {"intent": "read", "query_type": "seat_availability", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
+
+    # Class & section-wise student strength breakdown
+    if (
+        any(k in low for k in (
+            "per class", "per section", "each class", "each section",
+            "by class", "by section", "class-wise", "classwise", "class wise",
+            "section-wise", "sectionwise", "section wise",
+            "class strength", "section strength", "class count", "section count",
+            "student count", "students count", "strength per", "strength by",
+        ))
+        and not any(k in low for k in ("fee", "fees", "pending", "due", "attendance", "mark", "marks", "seat", "seats", "vacancy", "vacancies", "admission", "admissions", "notice"))
+    ):
+        return {"intent": "read", "query_type": "class_strength", "action_type": "", "params": params, "reply": "", "suggested_followups": []}
 
     # Student filtering (missing phone, gender, IIT, class/section count)
     if (
@@ -8626,7 +8745,7 @@ def _ai_check_teacher_rbac(user, plan, raw_message):
         if bool(params.get("apply_all_classes")) or str(params.get("target_scope") or "").lower() == "school_all":
             return ("I'm unable to do that because school-wide changes across all classes are restricted to the Principal.", 403)
 
-    if query_type in ("teachers_list", "admissions_list", "memories_list", "messages_list"):
+    if query_type in ("teachers_list", "admissions_list", "list_admission_requests", "memories_list", "messages_list"):
         return (f"I'm unable to do that because {query_type.replace('_', ' ')} can only be viewed by the Principal.", 403)
 
     # Check if teacher asked for "class-wise" or "all classes" across school when restricted
@@ -8658,7 +8777,7 @@ def _ai_check_teacher_rbac(user, plan, raw_message):
         if access_err:
             return (access_err[0].get("error") or f"Access denied. Limited to {scope_label}.", 403)
 
-    if query_type == "admissions_status" and any(k in low for k in ("applicant", "application", "pending review")):
+    if query_type in ("seat_availability", "seats_status", "admissions_status") and any(k in low for k in ("applicant", "application", "pending review", "admission request")):
         return ("Access denied. Website admission applications can only be reviewed by the Principal.", 403)
 
     adm_candidates = []
@@ -9507,6 +9626,74 @@ def _ai_handle_read_query(user, plan, raw_message):
             "suggested_followups": ["Students without phone numbers", "Today's attendance"],
         }
 
+    # 7b. Class & Section-wise Student Strength
+    if query_type == "class_strength":
+        by_pair = {}
+        for stu in scoped_students:
+            g = str(stu.get("grade") or "").strip() or "Unassigned"
+            s = str(stu.get("section") or "A").strip().upper()
+            bucket = by_pair.setdefault((g, s), {"total": 0, "boys": 0, "girls": 0, "iit": 0})
+            bucket["total"] += 1
+            gen = str(stu.get("gender") or "").strip().lower()
+            if gen == "male":
+                bucket["boys"] += 1
+            elif gen == "female":
+                bucket["girls"] += 1
+            if is_iit_eligible(g, s) or str(stu.get("stream") or "").strip().upper() == "IIT":
+                bucket["iit"] += 1
+
+        sorted_pairs = sorted(
+            by_pair.keys(),
+            key=lambda p: (ERP_GRADE_ORDER.get(p[0], 999), p[1]),
+        )
+        rows = []
+        for g, s in sorted_pairs:
+            b = by_pair[(g, s)]
+            rows.append([
+                g,
+                f"Sec {s}",
+                str(b["total"]),
+                str(b["boys"]),
+                str(b["girls"]),
+                str(b["iit"]),
+            ])
+
+        total_students = len(scoped_students)
+        classes_covered = len({g for g, _ in sorted_pairs if g != "Unassigned"})
+        sections_count = len(sorted_pairs)
+        total_boys = sum(b["boys"] for b in by_pair.values())
+        total_girls = sum(b["girls"] for b in by_pair.values())
+        total_iit = sum(b["iit"] for b in by_pair.values())
+
+        scope_title = (
+            "school-wide"
+            if (role == "principal" and not grade_filter and not section_filter)
+            else f"{grade_filter or 'all permitted classes'}{f' - Sec {section_filter}' if section_filter else ''}"
+        )
+        return {
+            "type": "answer",
+            "reply": (
+                f"Class & section-wise student strength ({scope_title}): "
+                f"{total_students} active student(s) across {classes_covered} class(es) and {sections_count} section(s)."
+                if rows
+                else f"No active students found for {scope_title}."
+            ),
+            "highlights": [
+                {"label": "TOTAL STUDENTS", "value": str(total_students)},
+                {"label": "CLASSES COVERED", "value": str(classes_covered)},
+                {"label": "SECTIONS", "value": str(sections_count)},
+                {"label": "BOYS / GIRLS", "value": f"{total_boys} / {total_girls}"},
+                {"label": "IIT TRACK", "value": str(total_iit)},
+            ],
+            "columns": ["CLASS", "SECTION", "STUDENTS", "BOYS", "GIRLS", "IIT TRACK"],
+            "rows": rows,
+            "suggested_followups": (
+                ["Today's attendance", "Class-wise pending fees", "Seat availability"]
+                if role == "principal"
+                else ["Today's attendance", "Students below 75% in my class"]
+            ),
+        }
+
     # 8. Notices List
     if query_type in ("notices_list", "list_notices"):
         notices = load_notices()
@@ -9531,7 +9718,7 @@ def _ai_handle_read_query(user, plan, raw_message):
         }
 
     # 8. Seats & Admissions Status
-    if query_type in ("seats_status", "admissions_status"):
+    if query_type in ("seat_availability", "seats_status", "admissions_status"):
         seats = load_seats()
         settings = load_settings()
         adm_open = bool(settings.get("admissions_open", True))
@@ -9604,34 +9791,63 @@ def _ai_handle_read_query(user, plan, raw_message):
         }
 
     # 8c. Admissions Applications List (Principal Only)
-    if query_type == "admissions_list":
+    if query_type in ("list_admission_requests", "admissions_list"):
         apps = load_admissions()
+        settings = load_settings()
+        adm_open = bool(settings.get("admissions_open", True))
         if grade_filter:
             apps = [a for a in apps if _normalize_erp_grade(a.get("grade")) == grade_filter]
-        pending_cnt = sum(1 for a in apps if a.get("status") == "Pending Review")
-        approved_cnt = sum(1 for a in apps if a.get("status") == "Approved")
+        apps.sort(
+            key=lambda a: str(a.get("submissionDate") or a.get("createdAt") or ""),
+            reverse=True,
+        )
+        pending_cnt = sum(
+            1 for a in apps if str(a.get("status") or "").strip().lower() in ("pending review", "pending")
+        )
+        approved_cnt = sum(
+            1 for a in apps if str(a.get("status") or "").strip().lower() == "approved"
+        )
+        rejected_cnt = sum(
+            1
+            for a in apps
+            if str(a.get("status") or "").strip().lower()
+            in ("rejected", "re-upload requested", "declined")
+        )
         rows = [
             [
-                str(a.get("referenceCode") or a.get("id") or ""),
-                str(a.get("studentName") or ""),
-                str(a.get("grade") or ""),
-                str(a.get("stream") or "GENERAL"),
+                str(a.get("referenceCode") or a.get("id") or "—"),
+                str(a.get("studentName") or "—"),
+                str(a.get("grade") or "—"),
                 str(a.get("phone") or "—"),
                 str(a.get("status") or "Pending Review"),
+                str(a.get("submissionDate") or a.get("createdAt") or "")[:10] or "—",
             ]
             for a in apps[:60]
         ]
+        followups = []
+        if pending_cnt > 0:
+            followups.append("Approve all pending admission requests")
+        if approved_cnt > 0:
+            followups.append("Enroll approved admissions")
+        followups.append("Seat availability")
         return {
             "type": "answer",
-            "reply": f"Found {len(apps)} admission application(s): {pending_cnt} Pending Review, {approved_cnt} Approved.",
+            "reply": (
+                f"Found {len(apps)} admission request(s): {pending_cnt} Pending Review, "
+                f"{approved_cnt} Approved, {rejected_cnt} Rejected."
+                if apps
+                else "No admission applications have been submitted yet."
+            ),
             "highlights": [
-                {"label": "Applications", "value": str(len(apps))},
-                {"label": "Pending", "value": str(pending_cnt)},
-                {"label": "Approved", "value": str(approved_cnt)},
+                {"label": "TOTAL APPLICATIONS", "value": str(len(apps))},
+                {"label": "PENDING REVIEW", "value": str(pending_cnt)},
+                {"label": "APPROVED", "value": str(approved_cnt)},
+                {"label": "REJECTED", "value": str(rejected_cnt)},
+                {"label": "ADMISSIONS STATUS", "value": "OPEN" if adm_open else "CLOSED"},
             ],
-            "columns": ["Ref ID", "Student Name", "Class", "Track", "Phone", "Status"],
+            "columns": ["REF ID", "APPLICANT NAME", "CLASS", "PARENT PHONE", "STATUS", "DATE"],
             "rows": rows,
-            "suggested_followups": ["Approve all pending admissions", "Enroll approved admissions"] if pending_cnt or approved_cnt else ["Seat availability"],
+            "suggested_followups": followups,
         }
 
     # 8d. Gallery Memories List (Principal Only)
@@ -11986,27 +12202,9 @@ def _ai_extract_history_candidates(history):
     return []
 
 
-@app.route("/api/erp/ai-assistant", methods=["POST"])
-def erp_ai_assistant_route():
-    user = verify_erp_token()
-    if not user:
-        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
-
+def _run_erp_ai_assistant_core(user, message, history):
+    """Unified ERP AI Read + Single/Bulk Write planner & preview generator."""
     role = user.get("role")
-    if role not in ("principal", "teacher"):
-        return _no_store_json({"error": "Forbidden. AI Assistant is restricted to Principal and Class Teachers."}, 403)
-
-    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
-        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
-
-    _ensure_erp_seeded()
-    data = request.get_json(silent=True) or {}
-    message = str(data.get("message") or "").strip()
-    history = data.get("history") if isinstance(data.get("history"), list) else []
-
-    if not message:
-        return _no_store_json({"error": "Message is required."}, 400)
-
     today_ist = _ist_today_str()
     settings = load_settings()
     api_key = _resolve_gemini_api_key(settings)
@@ -12051,8 +12249,16 @@ def erp_ai_assistant_route():
     if plan is None:
         plan = fallback_plan
     elif came_from_gemini:
+        # Enforce deterministic routing for class_strength, list_admission_requests, and seat_availability
+        # so Gemini never falls back to school_overview or confuses admission requests with seat counts.
+        fb_qt = str(fallback_plan.get("query_type") or "").lower()
+        gm_qt = str(plan.get("query_type") or "").lower()
+        if str(fallback_plan.get("intent") or "") == "read" and fb_qt in ("class_strength", "list_admission_requests", "seat_availability"):
+            if str(plan.get("intent") or "").lower() in ("read", "clarify", "unknown") and gm_qt != fb_qt:
+                plan = fallback_plan
+                came_from_gemini = False
         # Never let Gemini loop with a clarify prompt when the user asked to remove/clear/keep empty
-        if _ai_is_clear_intent(effective_message) and str(fallback_plan.get("intent") or "") == "write":
+        elif _ai_is_clear_intent(effective_message) and str(fallback_plan.get("intent") or "") == "write":
             fb_action = str(fallback_plan.get("action_type") or "")
             gm_intent = str(plan.get("intent") or "").lower()
             if gm_intent == "clarify" or gm_intent == "unknown":
@@ -12186,6 +12392,562 @@ def erp_ai_assistant_route():
     return _no_store_json(_ai_handle_read_query(user, plan, effective_message))
 
 
+@app.route("/api/erp/ai-assistant", methods=["POST"])
+def erp_ai_assistant_route():
+    user = verify_erp_token()
+    if not user:
+        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return _no_store_json({"error": "Forbidden. AI Assistant is restricted to Principal and Class Teachers."}, 403)
+
+    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
+        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
+
+    _ensure_erp_seeded()
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("message") or "").strip()
+    history = data.get("history") if isinstance(data.get("history"), list) else []
+
+    if not message:
+        return _no_store_json({"error": "Message is required."}, 400)
+
+    return _run_erp_ai_assistant_core(user, message, history)
+
+
+def _extract_uploaded_media_payload(file_field_names, b64_field_names, default_mime):
+    """Extract raw media bytes and mimeType from either multipart/form-data or JSON base64."""
+    media_bytes = b""
+    mime_type = default_mime
+    meta = {}
+
+    if request.files:
+        file_obj = None
+        for fname in file_field_names:
+            if fname in request.files and request.files[fname]:
+                file_obj = request.files[fname]
+                break
+        if file_obj is not None:
+            media_bytes = file_obj.read() or b""
+            mime_type = str(file_obj.mimetype or default_mime).split(";")[0].strip() or default_mime
+        meta = request.form.to_dict() if request.form else {}
+    else:
+        data = request.get_json(silent=True) or {}
+        meta = data if isinstance(data, dict) else {}
+        raw_b64 = ""
+        for bkey in b64_field_names:
+            if data.get(bkey):
+                raw_b64 = str(data.get(bkey) or "").strip()
+                break
+        if raw_b64.startswith("data:") and ";base64," in raw_b64:
+            header_part, raw_b64 = raw_b64.split(";base64,", 1)
+            extracted_mime = header_part[5:].strip()
+            if extracted_mime:
+                mime_type = extracted_mime
+        elif data.get("mimeType") or data.get("mime_type"):
+            mime_type = str(data.get("mimeType") or data.get("mime_type")).split(";")[0].strip() or default_mime
+        if raw_b64:
+            try:
+                media_bytes = base64.b64decode(raw_b64, validate=False)
+            except Exception:
+                media_bytes = b""
+
+    return media_bytes, mime_type, meta
+
+
+def _parse_scan_subject_from_text(raw_text):
+    low = str(raw_text or "").lower()
+    for subj in list(BASE_EXAM_SUBJECTS) + ["IIT"]:
+        if subj.lower() in low:
+            return subj
+    if any(w in low for w in ("math", "maths", "mathematics")):
+        return "Mathematics"
+    if "social" in low:
+        return "Social Studies"
+    if "bio" in low:
+        return "Biology"
+    if "phy" in low:
+        return "Physics"
+    if "chem" in low:
+        return "Chemistry"
+    if "sci" in low:
+        return "Science"
+    if "eng" in low:
+        return "English"
+    if "tel" in low:
+        return "Telugu"
+    if "hin" in low:
+        return "Hindi"
+    return ""
+
+
+@app.route("/api/erp/ai-assistant/scan-register", methods=["POST"])
+def erp_ai_assistant_scan_register_route():
+    user = verify_erp_token()
+    if not user:
+        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return _no_store_json({"error": "Forbidden. AI Register Scan is restricted to Principal and Class Teachers."}, 403)
+
+    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
+        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
+
+    _ensure_erp_seeded()
+    image_bytes, mime_type, meta = _extract_uploaded_media_payload(
+        ("image", "file", "photo"),
+        ("imageBase64", "image_base64", "image"),
+        "image/jpeg",
+    )
+    if not image_bytes:
+        return _no_store_json({"error": "Register photo is required."}, 400)
+    if len(image_bytes) > 5 * 1024 * 1024:
+        return _no_store_json({"error": "Image file is too large (max 5 MB after compression)."}, 413)
+
+    hint = str(meta.get("hint") or "").strip()
+    raw_class = str(meta.get("class_name") or meta.get("grade") or "").strip()
+    raw_sec = str(meta.get("section") or "").strip()
+    raw_exam = str(meta.get("exam_type") or meta.get("examName") or "").strip()
+    raw_subj = str(meta.get("subject") or "").strip()
+    raw_date = str(meta.get("date") or "").strip()
+
+    hint_grade, hint_sec = _ai_extract_grade_section_from_text(f"{raw_class} {raw_sec} {hint}")
+    if role == "teacher":
+        t_grade = str(user.get("assignedGrade") or "").strip()
+        t_sec = str(user.get("assignedSection") or "").strip().upper()
+        if (
+            (t_grade.upper() != "ALL" or t_sec != "ALL")
+            and any(k in hint.lower() for k in ("all classes", "other class", "other section", "whole school"))
+        ):
+            return _no_store_json({
+                "error": f"Access denied. Your account is strictly scoped to {_ai_teacher_scope_label(user)}.",
+                "type": "forbidden",
+            }, 403)
+        if hint_grade or hint_sec:
+            chk_g = hint_grade or ("Class 9" if t_grade.upper() == "ALL" else t_grade)
+            chk_s = hint_sec or ("A" if t_sec == "ALL" else t_sec)
+            access_err = _check_teacher_class_access(user, chk_g, chk_s)
+            if access_err:
+                return _no_store_json({
+                    "error": access_err[0].get("error") or f"Access denied. Limited to {_ai_teacher_scope_label(user)}.",
+                    "type": "forbidden",
+                }, 403)
+
+    settings = load_settings()
+    api_key = _resolve_gemini_api_key(settings)
+    if not api_key:
+        return _no_store_json({"error": "Gemini Vision API is not configured (missing GEMINI_API_KEY)."}, 503)
+
+    today_ist = _ist_today_str()
+    sys_instruction = (
+        "You are an OCR & structured extraction assistant for Vijaya Bharathi English Medium High School registers.\n"
+        "Inspect the handwritten or printed school register photo carefully.\n"
+        "Auto-detect whether the sheet is:\n"
+        "- 'attendance': columns/marks with P/A, Present/Absent, ticks (✓), or crosses (✗).\n"
+        "- 'marks': exam marks sheet (e.g. FA-1, FA-2, SA-1, SA-2, subject name, max marks, numeric scores or AB/Absent).\n"
+        "Output ONLY a single valid JSON object (no markdown fences) with this exact schema:\n"
+        "{\n"
+        '  "mode": "attendance" | "marks",\n'
+        '  "class_name": "",\n'
+        '  "section": "",\n'
+        '  "date": "YYYY-MM-DD",\n'
+        '  "exam_type": "",\n'
+        '  "subject": "",\n'
+        '  "max_marks": null,\n'
+        '  "notes": "",\n'
+        '  "rows": [\n'
+        '    {"roll_no": "", "raw_name": "", "value": "Present|Absent|<number>|AB", "confidence": "high|medium|low", "note": ""}\n'
+        "  ]\n"
+        "}\n"
+        "Rules:\n"
+        "1. Extract EVERY student row visible in the register in top-to-bottom order.\n"
+        "2. For attendance, normalize ticks/P/1 to 'Present' and A/✗/0/AB to 'Absent'.\n"
+        "3. For marks, put the numeric score string (e.g. '23' or '18.5') or 'AB' if absent.\n"
+        "4. Mark confidence as 'low' if handwriting is smudged, crossed out, ambiguous, or missing, and briefly explain in 'note'."
+    )
+    prompt_parts = [f"Today (IST): {today_ist}.", f"Valid classes: {', '.join(VALID_CLASSES)}."]
+    if hint:
+        prompt_parts.append(f"User hint: {hint}")
+    if raw_class or raw_sec:
+        prompt_parts.append(f"Provided class/section: {raw_class} {raw_sec}".strip())
+    if raw_exam or raw_subj:
+        prompt_parts.append(f"Provided exam/subject: {raw_exam} {raw_subj}".strip())
+    if raw_date:
+        prompt_parts.append(f"Provided date: {raw_date}")
+    prompt_parts.append("Return strict JSON only.")
+
+    try:
+        raw_vision, _ = _call_erp_ai_gemini_multimodal(
+            api_key,
+            sys_instruction,
+            "\n".join(prompt_parts),
+            image_bytes,
+            mime_type,
+            max_output_tokens=4096,
+        )
+    except Exception as e:
+        err_reason = _sanitize_error_reason(e, api_key)
+        return _no_store_json({"error": f"Could not scan register image: {err_reason}"}, 502)
+
+    vision = _ai_extract_json_object(raw_vision)
+    if not isinstance(vision, dict) or not isinstance(vision.get("rows"), list) or len(vision.get("rows")) == 0:
+        return _no_store_json({
+            "type": "clarify",
+            "reply": "I couldn't read student rows clearly from that photo. Please try a sharper, well-lit photo of the register (or add a hint like '10th A Maths FA1').",
+            "options": [],
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": [],
+        })
+
+    det_grade, det_sec = _ai_extract_grade_section_from_text(
+        f"{vision.get('class_name') or ''} {vision.get('section') or ''}"
+    )
+    if not det_grade and vision.get("class_name"):
+        det_grade = _normalize_erp_grade(vision.get("class_name")) or ""
+    if not det_sec and vision.get("section"):
+        det_sec = _normalize_erp_section(vision.get("section"))
+
+    if role == "teacher":
+        t_grade = str(user.get("assignedGrade") or "").strip()
+        t_sec = str(user.get("assignedSection") or "").strip().upper()
+        if det_grade or det_sec:
+            chk_g = det_grade or ("Class 9" if t_grade.upper() == "ALL" else t_grade)
+            chk_s = det_sec or ("A" if t_sec == "ALL" else t_sec)
+            access_err = _check_teacher_class_access(user, chk_g, chk_s)
+            if access_err:
+                return _no_store_json({
+                    "error": f"Access denied. Scanned register appears to be for {chk_g} - Section {chk_s}, outside your assigned scope ({_ai_teacher_scope_label(user)}).",
+                    "type": "forbidden",
+                }, 403)
+        eff_grade = hint_grade or det_grade or ("" if t_grade.upper() == "ALL" else t_grade)
+        eff_sec = hint_sec or det_sec or ("" if t_sec == "ALL" else t_sec)
+    else:
+        eff_grade = hint_grade or det_grade
+        eff_sec = hint_sec or det_sec
+
+    hint_low = hint.lower()
+    vision_mode = str(vision.get("mode") or "").strip().lower()
+    has_exam_hint = bool(raw_exam or raw_subj or re.search(r"\b(fa[- ]?[1-4]|sa[- ]?[1-2]|marks?|score|exam)\b", hint_low))
+    has_att_hint = bool(re.search(r"\b(attendance|present|absent|roll\s*call)\b", hint_low)) and not has_exam_hint
+    if has_exam_hint:
+        mode = "marks"
+    elif has_att_hint:
+        mode = "attendance"
+    else:
+        mode = "marks" if "mark" in vision_mode else "attendance"
+
+    # Resolve Date (attendance) or Exam & Subject (marks)
+    date_candidates = _ai_parse_date_range(hint, default_date="") if hint else []
+    eff_date = (
+        _normalize_attendance_date(raw_date)
+        or (date_candidates[0] if date_candidates and hint and any(w in hint_low for w in ("yesterday", "ninna", "tomorrow", "repu", "202", "dec", "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov")) else "")
+        or _normalize_attendance_date(vision.get("date"))
+        or today_ist
+    )
+
+    exam_src = f"{raw_exam} {hint} {vision.get('exam_type') or ''}"
+    exam_m = re.search(r"\b(FA[- ]?[1-4]|SA[- ]?[1-2])\b", exam_src, re.IGNORECASE)
+    if exam_m:
+        tok = exam_m.group(1).upper().replace(" ", "")
+        if "-" not in tok:
+            tok = f"{tok[:2]}-{tok[2:]}"
+        eff_exam = _canonical_exam_name(tok) or "FA-1"
+    else:
+        eff_exam = _canonical_exam_name(raw_exam or vision.get("exam_type") or "FA-1") or "FA-1"
+
+    eff_subject = (
+        _parse_scan_subject_from_text(raw_subj)
+        or _parse_scan_subject_from_text(hint)
+        or _parse_scan_subject_from_text(vision.get("subject"))
+        or _canonical_subject_name(vision.get("subject") or "Mathematics")
+        or "Mathematics"
+    )
+
+    all_students = _sort_erp_students([
+        _ai_normalize_student_dict(s)
+        for s in _load_erp_collection("erp_students", ERP_STUDENTS_TMP_FILE)
+    ])
+    permitted_students = [
+        s for s in all_students
+        if s.get("status", "Active") == "Active"
+        and (role != "teacher" or not _check_teacher_class_access(user, s.get("grade"), s.get("section")))
+    ]
+    scoped_students = [
+        s for s in permitted_students
+        if (not eff_grade or s.get("grade") == eff_grade)
+        and (not eff_sec or str(s.get("section") or "A").upper() == eff_sec)
+    ]
+    if not scoped_students and eff_grade:
+        scoped_students = [s for s in permitted_students if s.get("grade") == eff_grade]
+    if not scoped_students:
+        scoped_students = permitted_students
+
+    extracted_rows = vision.get("rows") or []
+    preview_rows = []
+    matched_pairs_counter = {}
+
+    for idx, raw_row in enumerate(extracted_rows[:80]):
+        if not isinstance(raw_row, dict):
+            continue
+        roll_raw = re.sub(r"^\D+", "", str(raw_row.get("roll_no") or "").strip()) or str(raw_row.get("roll_no") or "").strip()
+        raw_name = str(raw_row.get("raw_name") or raw_row.get("name") or "").strip()
+        raw_val = str(raw_row.get("value") or "").strip()
+        conf = str(raw_row.get("confidence") or "high").strip().lower()
+        if conf not in ("high", "medium", "low"):
+            conf = "medium"
+        note = str(raw_row.get("note") or "").strip()
+
+        matched_stu = None
+        name_res = find_matching_students(scoped_students, query=raw_name) if len(re.sub(r"[^A-Za-z]", "", raw_name)) >= 2 else {"matches": [], "top_score": 0.0}
+        roll_res = find_matching_students(scoped_students, roll_no=roll_raw) if roll_raw.isdigit() else {"matches": [], "top_score": 0.0}
+
+        if len(name_res["matches"]) == 1:
+            matched_stu = name_res["matches"][0]
+            if len(roll_res["matches"]) == 1 and _stu_adm(roll_res["matches"][0]) != _stu_adm(matched_stu):
+                if name_res["top_score"] < 0.85 and eff_grade and eff_sec:
+                    matched_stu = roll_res["matches"][0]
+                if conf == "high":
+                    conf = "medium"
+                note = note or f"Roll #{roll_raw} differs from roster Roll #{_stu_roll(matched_stu)}"
+        elif len(name_res["matches"]) > 1:
+            if roll_raw.isdigit():
+                clean_r = roll_raw.lstrip("0") or "0"
+                narrowed = [s for s in name_res["matches"] if (str(s.get("rollNo") or "").strip().lstrip("0") or "0") == clean_r]
+                if len(narrowed) == 1:
+                    matched_stu = narrowed[0]
+            if matched_stu is None:
+                matched_stu = name_res["matches"][0]
+                conf = "low"
+                note = note or "Multiple students matched; verify selection"
+        elif len(roll_res["matches"]) == 1:
+            matched_stu = roll_res["matches"][0]
+            if raw_name and difflib.SequenceMatcher(None, raw_name.lower(), _stu_name(matched_stu).lower()).ratio() < 0.5:
+                conf = "low"
+                note = note or f"Matched by Roll #{roll_raw}; verify name '{raw_name}'"
+            elif conf == "high":
+                conf = "medium"
+                note = note or f"Matched by Roll #{roll_raw}"
+
+        if matched_stu is not None:
+            pair_k = (_stu_grade(matched_stu), _stu_section(matched_stu))
+            matched_pairs_counter[pair_k] = matched_pairs_counter.get(pair_k, 0) + 1
+
+        # Normalize & validate value
+        stu_g = _stu_grade(matched_stu) if matched_stu else (eff_grade or "Class 10")
+        stu_s = _stu_section(matched_stu) if matched_stu else (eff_sec or "A")
+        is_absent = False
+        norm_val = raw_val
+        val_err = ""
+
+        if mode == "attendance":
+            rv_low = raw_val.lower()
+            if rv_low in ("p", "present", "tick", "✓", "✔", "1", "yes", "pr"):
+                norm_val = "Present"
+            elif rv_low in ("a", "ab", "absent", "x", "✗", "✘", "0", "no", "abs"):
+                norm_val = "Absent"
+            else:
+                norm_val = "Present"
+                conf = "low"
+                val_err = f"Unclear attendance mark '{raw_val or 'blank'}'"
+        else:
+            rv_low = raw_val.lower()
+            scheme = _get_subject_scheme(eff_exam, stu_g, stu_s, eff_subject)
+            max_allowed = scheme["totalMax"] if scheme.get("eligible") else (25.0 if eff_exam.startswith("FA") else 100.0)
+            if rv_low in ("ab", "absent", "a"):
+                is_absent = True
+                norm_val = "AB"
+            else:
+                num_m = re.search(r"-?\d+(?:\.\d+)?", raw_val)
+                if not num_m:
+                    norm_val = ""
+                    conf = "low"
+                    val_err = f"Unreadable mark '{raw_val or 'blank'}'"
+                else:
+                    num_val = round(float(num_m.group(0)), 1)
+                    norm_val = str(int(num_val) if num_val.is_integer() else num_val)
+                    range_err = _validate_mark_range(f"{eff_subject} marks", num_val, max_allowed)
+                    if range_err:
+                        conf = "low"
+                        val_err = range_err
+                    elif not scheme.get("eligible"):
+                        conf = "low"
+                        val_err = scheme.get("error") or "Subject not eligible for this class/section"
+
+        final_note = " • ".join(p for p in (val_err, note) if p)
+        needs_review = (matched_stu is None) or (conf != "high") or bool(val_err)
+        preview_rows.append({
+            "rowId": f"scan_row_{idx}",
+            "rollNo": (_stu_roll(matched_stu) if matched_stu else roll_raw) or "—",
+            "rawName": raw_name or f"Roll {roll_raw or idx + 1}",
+            "admissionNo": _stu_adm(matched_stu) if matched_stu else "",
+            "studentName": _stu_name(matched_stu) if matched_stu else "",
+            "grade": _stu_grade(matched_stu) if matched_stu else eff_grade,
+            "section": _stu_section(matched_stu) if matched_stu else eff_sec,
+            "matched": matched_stu is not None,
+            "value": norm_val,
+            "absent": is_absent,
+            "confidence": conf,
+            "needsReview": needs_review,
+            "note": final_note,
+            "included": True,
+        })
+
+    # If grade/section wasn't explicit, infer dominant pair from matched rows
+    if (not eff_grade or not eff_sec) and matched_pairs_counter:
+        dom_pair = max(matched_pairs_counter.items(), key=lambda kv: kv[1])[0]
+        if not eff_grade:
+            eff_grade = dom_pair[0]
+        if not eff_sec:
+            eff_sec = dom_pair[1]
+
+    roster_pool = [
+        s for s in permitted_students
+        if (not eff_grade or _stu_grade(s) == eff_grade)
+        and (not eff_sec or _stu_section(s) == eff_sec)
+    ] or scoped_students
+
+    roster_options = [
+        {
+            "admissionNo": _stu_adm(s),
+            "rollNo": _stu_roll(s) or "—",
+            "studentName": _stu_name(s),
+            "grade": _stu_grade(s),
+            "section": _stu_section(s),
+        }
+        for s in roster_pool[:120]
+    ]
+
+    scheme_summary = _get_subject_scheme(eff_exam, eff_grade or "Class 10", eff_sec or "A", eff_subject)
+    max_marks_val = (
+        scheme_summary["totalMax"]
+        if scheme_summary.get("eligible")
+        else float(vision.get("max_marks") or (25.0 if eff_exam.startswith("FA") else 100.0))
+    )
+    matched_count = sum(1 for r in preview_rows if r["matched"])
+    low_conf_count = sum(1 for r in preview_rows if r["needsReview"])
+    scope_desc = f"{eff_grade or 'Detected Class'}{f' - Sec {eff_sec}' if eff_sec else ''}"
+
+    reply_msg = (
+        f"Scanned {'Attendance Register' if mode == 'attendance' else f'{eff_exam} {eff_subject} Marks Register'} for {scope_desc}: "
+        f"matched {matched_count}/{len(preview_rows)} row(s)"
+        + (f" ({low_conf_count} highlighted for quick review)." if low_conf_count else ".")
+    )
+
+    return _no_store_json({
+        "type": "scan_preview",
+        "reply": reply_msg,
+        "action_id": f"scan_{uuid.uuid4().hex[:10]}",
+        "mode": mode,
+        "action_type": "mark_attendance" if mode == "attendance" else "update_marks",
+        "grade": eff_grade,
+        "section": eff_sec,
+        "date": eff_date,
+        "examName": eff_exam,
+        "subject": eff_subject,
+        "maxMarks": int(max_marks_val) if float(max_marks_val).is_integer() else max_marks_val,
+        "matchedCount": matched_count,
+        "totalRows": len(preview_rows),
+        "lowConfidenceCount": low_conf_count,
+        "rosterOptions": roster_options,
+        "rows": preview_rows,
+        "notes": str(vision.get("notes") or "").strip(),
+    })
+
+
+@app.route("/api/erp/ai-assistant/voice", methods=["POST"])
+def erp_ai_assistant_voice_route():
+    user = verify_erp_token()
+    if not user:
+        return _no_store_json({"error": "Unauthorized. Please log in to the ERP."}, 401)
+
+    role = user.get("role")
+    if role not in ("principal", "teacher"):
+        return _no_store_json({"error": "Forbidden. Voice AI Assistant is restricted to Principal and Class Teachers."}, 403)
+
+    if role == "teacher" and (not str(user.get("assignedGrade") or "").strip() or not str(user.get("assignedSection") or "").strip()):
+        return _no_store_json({"error": "No class/section scope assigned to your teacher account. Contact Principal."}, 403)
+
+    _ensure_erp_seeded()
+    audio_bytes, mime_type, meta = _extract_uploaded_media_payload(
+        ("audio", "file", "voice"),
+        ("audioBase64", "audio_base64", "audio"),
+        "audio/webm",
+    )
+    if not audio_bytes:
+        return _no_store_json({"error": "Audio recording is empty. Please speak and try again."}, 400)
+    if len(audio_bytes) > 5 * 1024 * 1024:
+        return _no_store_json({"error": "Audio clip is too large (max 5 MB)."}, 413)
+
+    history_raw = meta.get("history")
+    if isinstance(history_raw, str):
+        try:
+            history = json.loads(history_raw)
+        except Exception:
+            history = []
+    elif isinstance(history_raw, list):
+        history = history_raw
+    else:
+        history = []
+
+    settings = load_settings()
+    api_key = _resolve_gemini_api_key(settings)
+    if not api_key:
+        return _no_store_json({"error": "Gemini Voice API is not configured (missing GEMINI_API_KEY)."}, 503)
+
+    sys_instruction = (
+        "You are an accurate speech-to-command transcriber for Vijaya Bharathi English Medium High School ERP.\n"
+        "The speaker may speak in English, Telugu (తెలుగు), or Tenglish (mixed Telugu-English).\n"
+        "Transcribe and normalize the speech into ONE clear, concise English/Tenglish ERP command or question.\n"
+        "Preserve Indian student names, Admission IDs (VBHS-...), class & section names (e.g., 'Class 10 A', '10th C', '10th D'), "
+        "exam names (FA-1..FA-4, SA-1..SA-2), subjects, fee amounts in digits (e.g. 40000), and marks accurately.\n"
+        'Output ONLY valid JSON: {"transcript": "..."}'
+    )
+    try:
+        raw_voice, _ = _call_erp_ai_gemini_multimodal(
+            api_key,
+            sys_instruction,
+            "Transcribe this school ERP voice command into strict JSON {\"transcript\": \"...\"}.",
+            audio_bytes,
+            mime_type,
+            max_output_tokens=512,
+        )
+    except Exception as e:
+        err_reason = _sanitize_error_reason(e, api_key)
+        return _no_store_json({"error": f"Could not process voice recording: {err_reason}"}, 502)
+
+    parsed_voice = _ai_extract_json_object(raw_voice)
+    if isinstance(parsed_voice, dict) and str(parsed_voice.get("transcript") or "").strip():
+        transcript = str(parsed_voice.get("transcript") or "").strip()
+    else:
+        transcript = re.sub(r"^\s*```(?:json)?|```\s*$", "", raw_voice, flags=re.IGNORECASE).strip().strip('"')
+
+    if not transcript:
+        return _no_store_json({
+            "transcript": "",
+            "type": "clarify",
+            "reply": "I couldn't hear a clear command in that recording. Please speak clearly and try again.",
+            "options": [],
+            "highlights": [],
+            "columns": [],
+            "rows": [],
+            "suggested_followups": [],
+        })
+
+    core_resp = _run_erp_ai_assistant_core(user, transcript, history)
+    try:
+        resp_body = json.loads(core_resp.get_data(as_text=True) or "{}")
+    except Exception:
+        resp_body = {"reply": "Processed voice command."}
+    if not isinstance(resp_body, dict):
+        resp_body = {"reply": str(resp_body)}
+    resp_body["transcript"] = transcript
+    return _no_store_json(resp_body, core_resp.status_code)
+
+
 @app.route("/api/erp/ai-assistant/confirm", methods=["POST"])
 def erp_ai_assistant_confirm_route():
     user = verify_erp_token()
@@ -12204,6 +12966,8 @@ def erp_ai_assistant_confirm_route():
     action_type = str(data.get("action_type") or "").strip().lower()
     payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
     action_id = str(data.get("action_id") or "").strip()
+    raw_source = str(data.get("source") or payload.get("source") or "").strip().lower()
+    audit_source = "ai_scan" if raw_source == "ai_scan" else "ai_assistant"
 
     if not action_type:
         return _no_store_json({"error": "action_type is required."}, 400)
@@ -12476,7 +13240,7 @@ def erp_ai_assistant_confirm_route():
             user,
             target=f"{target_summary} ({date_str})",
             details={"sections": saved_labels, "present": total_present, "absent": total_absent, "actionId": action_id},
-            source="ai_assistant",
+            source=audit_source,
         )
         return _no_store_json({
             "ok": True,
@@ -12586,7 +13350,7 @@ def erp_ai_assistant_confirm_route():
             user,
             target=f"AI Marks Update ({updated_count} entry/entries)",
             details={"action_type": "update_marks", "affectedCount": updated_count, "actionId": action_id},
-            source="ai_assistant",
+            source=audit_source,
         )
         return _no_store_json({
             "ok": True,
